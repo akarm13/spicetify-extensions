@@ -30,6 +30,7 @@ import {
   saveConfig,
 } from '../src/config.ts';
 import { el } from '../src/utils/dom.ts';
+import { getTrackInfoBatch, resetMetadataState } from '../src/spotify/metadata.ts';
 
 /** Minimal in-memory IndexedDB fake for unit testing migration and error recovery. */
 function createFakeIndexedDB({ databases = {}, failOpensRemaining = 0 } = {}) {
@@ -84,6 +85,11 @@ function createFakeIndexedDB({ databases = {}, failOpensRemaining = 0 } = {}) {
                   r.onsuccess?.({ target: r });
                 });
               },
+              delete: (key) =>
+                makeReq((r) => {
+                  store.rows.delete(key);
+                  r.onsuccess?.({ target: r });
+                }),
               clear: () =>
                 makeReq((r) => {
                   store.rows.clear();
@@ -162,6 +168,47 @@ test('negative-miss TTL expires cleanly after 24 hours', async () => {
   assert.equal(hasActiveNegativeMiss('neg1', base + NEGATIVE_TTL_MS - 1), true);
   assert.equal(isNegativeExpired(entry, base + NEGATIVE_TTL_MS), true);
   assert.equal(getNegativeMiss('neg1', base + NEGATIVE_TTL_MS), null);
+});
+
+test('an expired negative miss read from IndexedDB is deleted from the store', async (t) => {
+  const prevIdb = globalThis.indexedDB;
+  const prevFetch = globalThis.fetch;
+  const prevSpicetify = globalThis.Spicetify;
+  t.after(async () => {
+    resetMetadataState();
+    await clearAllCache();
+    idb.reset();
+    globalThis.indexedDB = prevIdb;
+    globalThis.fetch = prevFetch;
+    globalThis.Spicetify = prevSpicetify;
+  });
+
+  idb.reset();
+  resetMetadataState();
+  await clearAllCache();
+  t.mock.method(console, 'warn', () => {});
+
+  const miss = (fetchedAt) => ({ v: CACHE_SCHEMA_VERSION, source: 'none', fetchedAt });
+  const rows = new Map([
+    ['stale', { id: 'stale', val: miss(Date.now() - NEGATIVE_TTL_MS - 1) }],
+    ['fresh', { id: 'fresh', val: miss(Date.now()) }],
+  ]);
+  globalThis.indexedDB = createFakeIndexedDB({
+    databases: {
+      [DB_NAME]: { tracks: { keyPath: 'id', rows }, meta: { keyPath: 'key', rows: new Map() } },
+    },
+  });
+  // No token, so the refetch of the stale id fails before anything is sent or written.
+  globalThis.Spicetify = { Platform: {} };
+  globalThis.fetch = async () => {
+    throw new Error('offline');
+  };
+
+  await getTrackInfoBatch(['stale', 'fresh']);
+  assert.equal(rows.has('stale'), false, 'the expired miss is gone');
+  assert.equal(rows.has('fresh'), true, 'a live miss stays');
+  assert.equal(hasActiveNegativeMiss('fresh'), true);
+  assert.equal(await idb.deleteMany([]), true);
 });
 
 test('trackDb enforces bounded LRU eviction', async (t) => {

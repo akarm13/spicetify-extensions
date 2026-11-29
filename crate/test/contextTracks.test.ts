@@ -219,3 +219,65 @@ test('a list longer than the memory cache keeps every track, and unanalysed ones
     ['tr7', 'tr300'],
   );
 });
+
+function playlistEnv(t, getContents) {
+  const prevSpicetify = globalThis.Spicetify;
+  const prevIdb = globalThis.indexedDB;
+  t.after(async () => {
+    clearContextCache();
+    resetMetadataState();
+    await clearAllCache();
+    idb.reset();
+    globalThis.Spicetify = prevSpicetify;
+    globalThis.indexedDB = prevIdb;
+  });
+
+  idb.reset();
+  globalThis.indexedDB = undefined;
+  clearContextCache();
+  globalThis.Spicetify = {
+    Platform: {
+      History: { location: { pathname: '/playlist/guardpl' } },
+      PlaylistAPI: { getContents },
+    },
+  };
+}
+
+test('a playlist whose track at a page boundary repeats its first track is not cut short', async (t) => {
+  const total = 450;
+  const allItems = makeTrackItems(0, total);
+  // The opener is in the playlist twice, and its second place is exactly where page two starts.
+  allItems[200] = { ...allItems[0] };
+
+  playlistEnv(t, async (_uri, { offset, limit }) => ({
+    items: allItems.slice(offset, offset + limit),
+    totalLength: total,
+  }));
+  await clearAllCache();
+  for (let i = 0; i < total; i += 1) {
+    trackDb[`tr${i}`] = { v: 3, source: 'audio-features', key: i % 12, mode: 1, tempo: 124 };
+  }
+
+  // The repeat itself is dropped as a duplicate; everything after it used to be lost with it.
+  const tracks = await loadContextTracks();
+  assert.equal(tracks.length, total - 1);
+  assert.equal(tracks[200].id, 'tr201');
+  assert.equal(tracks.at(-1).id, 'tr449');
+});
+
+test('an API that ignores offset and returns the first page again still stops', async (t) => {
+  const firstPage = makeTrackItems(0, 200);
+  let calls = 0;
+  playlistEnv(t, async () => {
+    calls += 1;
+    return { items: firstPage, totalLength: 450 };
+  });
+  await clearAllCache();
+  for (let i = 0; i < 200; i += 1) {
+    trackDb[`tr${i}`] = { v: 3, source: 'audio-features', key: i % 12, mode: 1, tempo: 124 };
+  }
+
+  const tracks = await loadContextTracks();
+  assert.equal(tracks.length, 200);
+  assert.equal(calls, 2);
+});

@@ -29,11 +29,46 @@ import { registerSetlistMenu } from './setbuilder/setlist.ts';
 import { clearContextCache } from './spotify/contextTracks.ts';
 import { MENU_ICON } from './ui/icon.ts';
 
+/**
+ * Everything startup dereferences. Spicetify fills its globals in one at a time, so `Platform`
+ * existing does not mean `Platform.History` or `Menu` do yet.
+ */
+export function startupApisReady(spicetify: any = (globalThis as any).Spicetify) {
+  return Boolean(
+    spicetify?.showNotification &&
+    spicetify?.Platform?.History?.listen &&
+    spicetify?.Menu?.Item &&
+    spicetify?.ContextMenu?.Item,
+  );
+}
+
+/** Run one optional piece of startup; a failure is logged and the rest carries on without it. */
+export function tryOptional(label, fn) {
+  try {
+    return fn();
+  } catch (error) {
+    console.error(`Diaton: ${label} failed to start:`, error);
+    return undefined;
+  }
+}
+
 export default async function crate() {
-  while (!Spicetify?.showNotification || !Spicetify?.Platform) {
+  while (!startupApisReady()) {
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
 
+  // Without this a throw is an unhandled rejection: nothing appears and nothing says why.
+  try {
+    await start();
+  } catch (error) {
+    console.error('Diaton: failed to start:', error);
+    try {
+      Spicetify?.showNotification?.('Diaton failed to start. See the console for details.', true);
+    } catch {}
+  }
+}
+
+async function start() {
   // Clean up any prior instance on hot-reload so observers and listeners never stack.
   if (typeof window.__crateDispose === 'function') {
     try {
@@ -48,8 +83,8 @@ export default async function crate() {
 
   loadConfig();
   initStyles();
-  registerDispose(initKeyFilter());
-  registerDispose(initKeyPopover());
+  registerDispose(tryOptional('key filter', () => initKeyFilter()));
+  registerDispose(tryOptional('key popover', () => initKeyPopover()));
 
   // Navigation aborts stale queue fetches, clears context cache, and resets manual key filters.
   const unlistenHistory = Spicetify.Platform.History.listen(() => {
@@ -63,16 +98,19 @@ export default async function crate() {
   initTrackDb();
   await initProductState();
 
-  const settingsMenu = new Spicetify.Menu.Item('Diaton settings', false, openSettings, MENU_ICON);
-  settingsMenu.register();
-  registerDispose(() => settingsMenu.deregister?.());
-  registerDispose(registerDownloadMenu());
-  registerDispose(registerSetBuilderMenu());
-  registerDispose(registerSetlistMenu());
+  // The menus and the Now Playing widget are extras: none of them may stop the column from loading.
+  tryOptional('settings menu', () => {
+    const settingsMenu = new Spicetify.Menu.Item('Diaton settings', false, openSettings, MENU_ICON);
+    settingsMenu.register();
+    registerDispose(() => settingsMenu.deregister?.());
+  });
+  registerDispose(tryOptional('download menu', () => registerDownloadMenu()));
+  registerDispose(tryOptional('set builder menu', () => registerSetBuilderMenu()));
+  registerDispose(tryOptional('setlist menu', () => registerSetlistMenu()));
 
   setQueueTrackInfo(queueTrackInfo);
   setAddInfoToTrack(addInfoToTrack);
-  registerDispose(initNowPlayingListener());
+  registerDispose(tryOptional('Now Playing listener', () => initNowPlayingListener()));
 
   const rowObserver = new IntersectionObserver(
     (entries) => {
@@ -88,7 +126,9 @@ export default async function crate() {
   );
   registerDispose(() => rowObserver.disconnect());
 
-  const listObservers = new Set<MutationObserver>();
+  // One entry per watched list. Each holds its root, so entries for lists that have left the page
+  // are dropped in `main`, or every playlist visited would stay in memory with its rows.
+  const listWatches = new Set<{ root: Element; stop: () => void }>();
 
   function createTracklistWatcher(render) {
     const updates = new WeakMap();
@@ -98,7 +138,14 @@ export default async function crate() {
         update = debounce(() => render(tracklist, rowObserver), 50);
         const obs = new MutationObserver(update);
         obs.observe(tracklist, { childList: true, subtree: true });
-        listObservers.add(obs);
+        listWatches.add({
+          root: tracklist,
+          stop: () => {
+            obs.disconnect();
+            // Forgotten too, so a root that is attached again gets a fresh observer.
+            updates.delete(tracklist);
+          },
+        });
         updates.set(tracklist, update);
       } else if (!refresh) {
         return;
@@ -111,6 +158,12 @@ export default async function crate() {
   const watchRecommendations = createTracklistWatcher(updateRecommendations);
 
   function main(refresh: any = false) {
+    for (const watch of listWatches) {
+      if (watch.root.isConnected) continue;
+      watch.stop();
+      listWatches.delete(watch);
+    }
+
     findTracklistRoots().forEach((tracklist) => watchTracklist(tracklist, refresh));
 
     document
@@ -157,8 +210,9 @@ export default async function crate() {
     disposeKeyPopover();
     unmountNowPlaying();
     resetColumnState();
-    listObservers.forEach((obs) => obs.disconnect());
-    listObservers.clear();
+    listWatches.forEach((watch) => watch.stop());
+    listWatches.clear();
+    GridCoordinator.cleanup();
     while (disposers.length > 0) {
       const fn = disposers.pop();
       try {

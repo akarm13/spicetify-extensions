@@ -26,6 +26,7 @@ import {
   writeStringField,
   writeUint32Field,
 } from '../src/spotify/wire.ts';
+import { isExtendedMetadataBlocked } from '../src/spotify/client.ts';
 
 function makeKind10Response(tracks) {
   const out = [];
@@ -514,4 +515,279 @@ test('a record resolved while audio-features was rate-limited is partial and fet
   assert.equal(second.energy, 80);
   assert.equal(second.partial, undefined);
   assert.equal(second.tempo, 128, 'mixing data still wins for tempo');
+});
+
+// --- Rate limits, shared batches, provenance, and what the popover learns ---
+
+test('a 429 from extended-metadata stops further requests until it lifts, and caches no miss', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(globalThis.crypto, 'getRandomValues', (array) => array.fill(0));
+  t.mock.timers.enable({ apis: ['Date'], now: 3_000_000 });
+
+  const k222 = makeKind222Response([{ id: 'rl2', bpm: 128, keyName: 'A', mode: 0, camelot: '8A' }]);
+  let limited = true;
+  let posts = 0;
+  globalThis.fetch = async (url, init) => {
+    if (url.includes('/audio-features')) {
+      return { ok: true, status: 200, json: async () => ({ audio_features: [null] }) };
+    }
+    posts += 1;
+    if (limited) return { ok: false, status: 429, headers: new Headers({ 'retry-after': '120' }) };
+    return okBytes(init.body.includes(0xde) ? k222 : new Uint8Array(0));
+  };
+
+  assert.equal(await getTrackInfo('rl1'), null);
+  const postsAfterFirst = posts;
+  assert.ok(postsAfterFirst >= 1);
+  assert.equal(isExtendedMetadataBlocked(), true);
+  assert.equal(hasActiveNegativeMiss('rl1'), false, 'a rate limit is not "no data"');
+
+  // The next scroll batch sends nothing to the limited endpoint, and still caches no miss.
+  assert.equal(await getTrackInfo('rl2'), null);
+  assert.equal(posts, postsAfterFirst);
+  assert.equal(hasActiveNegativeMiss('rl2'), false);
+
+  // Retry-After was two minutes: still blocked after one, open again after two.
+  t.mock.timers.tick(60_000 + 1);
+  assert.equal(isExtendedMetadataBlocked(), true);
+  t.mock.timers.tick(60_000);
+  assert.equal(isExtendedMetadataBlocked(), false);
+
+  limited = false;
+  const info = await getTrackInfo('rl2');
+  assert.equal(info.tempo, 128);
+  assert.ok(posts > postsAfterFirst);
+});
+
+test('a short or missing Retry-After still backs off for a minimum time', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+  t.mock.method(console, 'warn', () => {});
+  t.mock.timers.enable({ apis: ['Date'], now: 4_000_000 });
+
+  globalThis.fetch = async (url) => {
+    if (url.includes('/audio-features')) {
+      return { ok: true, status: 200, json: async () => ({ audio_features: [null] }) };
+    }
+    return { ok: false, status: 429, headers: new Headers({ 'retry-after': '1' }) };
+  };
+
+  await getTrackInfo('rl3');
+  t.mock.timers.tick(30_000);
+  assert.equal(isExtendedMetadataBlocked(), true);
+
+  resetMetadataState();
+  assert.equal(isExtendedMetadataBlocked(), false, 'resetMetadataState clears the backoff');
+});
+
+test('a caller that joined a batch still gets its data when the starter aborts', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+
+  let afFetches = 0;
+  globalThis.fetch = async (url, init) => {
+    if (!url.includes('/audio-features')) return okBytes(new Uint8Array(0));
+    afFetches += 1;
+    if (afFetches === 1) {
+      // The row queue's request: it hangs until navigation aborts it.
+      await new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () =>
+          reject(new DOMException('Aborted', 'AbortError')),
+        );
+      });
+    }
+    return okFeatures(url);
+  };
+
+  const rowQueue = new AbortController();
+  const starter = getTrackInfoBatch(['join1'], { signal: rowQueue.signal });
+  // Now Playing passes no signal; the set builder passes its own.
+  const nowPlaying = getTrackInfo('join1');
+  const setBuilder = getTrackInfoBatch(['join1'], { signal: new AbortController().signal });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  rowQueue.abort();
+  const [[fromStarter], fromNowPlaying, [fromSetBuilder]] = await Promise.all([
+    starter,
+    nowPlaying,
+    setBuilder,
+  ]);
+
+  assert.equal(fromStarter, null, 'the aborted caller gets nothing');
+  assert.equal(fromNowPlaying.tempo, 126);
+  assert.equal(fromSetBuilder.tempo, 126);
+  assert.equal(afFetches, 2, 'the two waiters share one retry');
+});
+
+test('a joined batch that fails is retried once, not in a loop, and an aborted waiter not at all', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+  t.mock.method(console, 'warn', () => {});
+
+  let afFetches = 0;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  globalThis.fetch = async (url) => {
+    if (!url.includes('/audio-features')) return okBytes(new Uint8Array(0));
+    afFetches += 1;
+    await gate;
+    throw new Error('network down');
+  };
+
+  const gone = new AbortController();
+  const starter = getTrackInfoBatch(['join2']);
+  const waiter = getTrackInfoBatch(['join2']);
+  const abortedWaiter = getTrackInfoBatch(['join2'], { signal: gone.signal });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  gone.abort();
+  release();
+
+  assert.deepEqual(await Promise.all([starter, waiter, abortedWaiter]), [[null], [null], [null]]);
+  assert.equal(afFetches, 2, 'the original request and one retry');
+});
+
+test('keySource and tempoSource name where each value came from', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+
+  // Mixing data has a tempo for `prov1` but no key; audio-features has both.
+  const k222 = makeKind222Response([{ id: 'prov1', bpm: 128 }]);
+  globalThis.fetch = async (url, init) => {
+    if (url.includes('/audio-features')) return okFeatures(url);
+    return okBytes(init.body.includes(0xde) ? k222 : new Uint8Array(0));
+  };
+
+  const [mixed, featuresOnly] = await getTrackInfoBatch(['prov1', 'prov2']);
+  assert.equal(mixed.key, 9);
+  assert.equal(mixed.tempo, 128);
+  assert.equal(mixed.keySource, 'features');
+  assert.equal(mixed.tempoSource, 'attributes');
+  assert.equal(mixed.source, 'audio-features', 'the label follows the key, not the tempo');
+
+  assert.equal(featuresOnly.keySource, 'features');
+  assert.equal(featuresOnly.tempoSource, 'features');
+  assert.equal(featuresOnly.source, 'audio-features');
+  assert.equal(isInfoComplete(mixed), true);
+});
+
+test('provenance is carried forward with the value, and old records without it keep their label', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+
+  const base = { v: 3, key: 7, mode: 1, tempo: 124 };
+  trackDb.carry1 = { ...base, source: 'audio-attributes-v2', keySource: 'attributes' };
+  trackDb.carry2 = { ...base, source: 'audio-attributes-v2' };
+  trackDb.carry3 = { ...base, source: 'audio-features' };
+
+  // Every source answers, and none has a key or tempo this time.
+  globalThis.fetch = async (url) => {
+    if (!url.includes('/audio-features')) return okBytes(new Uint8Array(0));
+    const ids = new URL(url).searchParams.get('ids').split(',');
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        audio_features: ids.map((id) => ({ id, key: -1, mode: -1, tempo: 0, energy: 0.7 })),
+      }),
+    };
+  };
+
+  const [one, two, three] = await getTrackInfoBatch(['carry1', 'carry2', 'carry3']);
+  assert.equal(one.key, 7);
+  assert.equal(one.keySource, 'attributes');
+  assert.equal(one.source, 'audio-attributes-v2');
+  assert.equal(two.keySource, undefined);
+  assert.equal(two.source, 'audio-attributes-v2');
+  assert.equal(three.source, 'audio-features');
+  assert.equal(three.energy, 70);
+});
+
+test('the popover reading is written back, and the comparison is against what was cached before', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+  t.mock.method(console, 'warn', () => {});
+
+  const before = {
+    v: CACHE_SCHEMA_VERSION,
+    source: 'audio-features',
+    fetchedAt: 1234,
+    key: 7,
+    mode: 1,
+    tempo: 124,
+    keySource: 'features',
+    tempoSource: 'features',
+    energy: 81,
+    partial: true,
+  };
+  trackDb.wb1 = before;
+  const k222 = makeKind222Response([
+    { id: 'wb1', bpm: 128.0, keyName: 'F#', mode: 1, camelot: '2B' },
+  ]);
+  let posts = 0;
+  globalThis.fetch = async () => {
+    posts += 1;
+    return okBytes(k222);
+  };
+
+  const comparison = await getTrackSourceComparison('wb1');
+  assert.equal(comparison.keyMatches, false, 'the sources disagreed');
+  assert.equal(comparison.tempoDiff, 4);
+  assert.equal(comparison.cached.key, 7, 'the record as it was');
+
+  const after = trackDb.wb1;
+  assert.equal(after.key, 6);
+  assert.equal(after.mode, 1);
+  assert.equal(after.tempo, 128);
+  assert.equal(after.keySource, 'attributes');
+  assert.equal(after.tempoSource, 'attributes');
+  assert.equal(after.source, 'audio-attributes-v2');
+  assert.equal(after.energy, 81, 'descriptors are kept');
+  assert.equal(after.partial, true, 'still owes a retry of the other sources');
+  assert.equal(after.fetchedAt, 1234, 'and on its original clock');
+
+  // Nothing new to learn the second time: the record is left alone.
+  await getTrackSourceComparison('wb1');
+  assert.equal(trackDb.wb1, after);
+  assert.equal(posts, 2);
+});
+
+test('the popover reading does not invent a record for a track that has none', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+
+  const k222 = makeKind222Response([{ id: 'wb2', bpm: 128.0, keyName: 'A', mode: 0 }]);
+  globalThis.fetch = async () => okBytes(k222);
+
+  const comparison = await getTrackSourceComparison('wb2');
+  assert.equal(comparison.attributes.tempo, 128);
+  assert.equal(trackDb.wb2, undefined, 'a record with no descriptors would read as complete');
+});
+
+test('a failed IndexedDB write is reported once per session', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+  const warn = t.mock.method(console, 'warn', () => {});
+
+  // setupSpotifyEnv removes indexedDB, so every write fails.
+  globalThis.fetch = async (url) =>
+    url.includes('/audio-features') ? okFeatures(url) : okBytes(new Uint8Array(0));
+
+  await getTrackInfoBatch(['idbw1']);
+  await getTrackInfoBatch(['idbw2']);
+  const saves = warn.mock.calls.filter((call) => String(call.arguments[0]).includes('IndexedDB'));
+  assert.equal(saves.length, 1);
+  assert.equal(trackDb.idbw2.tempo, 126, 'the data is still served from memory');
 });

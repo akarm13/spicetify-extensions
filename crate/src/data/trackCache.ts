@@ -385,6 +385,25 @@ export const idb = {
       return false;
     }
   },
+  deleteMany: async (ids) => {
+    if (!ids?.length) return true;
+    const db = await ensureDb();
+    if (!db) return false;
+    try {
+      return await new Promise((resolve) => {
+        const transaction = db.transaction([TRACKS_STORE], 'readwrite');
+        const store = transaction.objectStore(TRACKS_STORE);
+        ids.forEach((id) => store.delete(id));
+        transaction.oncomplete = () => resolve(true);
+        transaction.onerror = () => resolve(false);
+        transaction.onabort = () => resolve(false);
+      });
+    } catch (error) {
+      console.warn('Diaton: IndexedDB deleteMany failed', error);
+      idb.reset();
+      return false;
+    }
+  },
   getMeta: async (key) => {
     const db = await ensureDb();
     if (!db || !db.objectStoreNames.contains(META_STORE)) return null;

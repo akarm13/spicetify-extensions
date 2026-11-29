@@ -158,7 +158,8 @@ export async function getAudioAttributesDetailed(ids, { signal }: any = {}) {
       entries.push(...decodeAudioAttributes(buf));
     } catch (error) {
       for (const id of chunk) failedIds.add(id);
-      if (error?.name !== 'AbortError') {
+      // A skipped request during a rate limit is expected, and would log once per scroll batch.
+      if (error?.name !== 'AbortError' && error?.code !== 'RATE_LIMITED') {
         console.warn('Diaton: audio attributes fallback failed', error);
       }
     }

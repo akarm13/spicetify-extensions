@@ -11,6 +11,19 @@ import { encodeExtendedMetadataRequest } from './protobuf.ts';
 const EXTENDED_METADATA_URL =
   'https://spclient.wg.spotify.com/extended-metadata/v0/extended-metadata';
 const DEFAULT_TIMEOUT_MS = 15_000;
+// After a 429 with no usable retry-after, and the least a short one is honoured for.
+const RATE_LIMIT_MIN_MS = 60_000;
+
+// Shared by every extension kind: they are one endpoint, so one 429 speaks for all of them.
+let extendedMetadataBlockedUntil = 0;
+
+export function isExtendedMetadataBlocked(now: any = Date.now()) {
+  return now < extendedMetadataBlockedUntil;
+}
+
+export function resetExtendedMetadataBackoff() {
+  extendedMetadataBlockedUntil = 0;
+}
 
 let country = 'US';
 let catalogue = 'premium';
@@ -101,6 +114,18 @@ export async function getExtendedMetadata(
   extensionKind,
   { signal, timeoutMs = DEFAULT_TIMEOUT_MS }: any = {},
 ) {
+  // Rate-limited: fail without sending, so scrolling does not keep POSTing into the limit. It is a
+  // thrown error like any other failed request, which callers never record as "Spotify has no data".
+  if (isExtendedMetadataBlocked()) {
+    const error: any = new Error(
+      `extended-metadata (kind ${extensionKind}) skipped: rate-limited, retrying later`,
+    );
+    error.status = 429;
+    error.code = 'RATE_LIMITED';
+    error.retryAfterMs = extendedMetadataBlockedUntil - Date.now();
+    throw error;
+  }
+
   const taskId = new Uint8Array(16);
   if (globalThis.crypto?.getRandomValues) {
     globalThis.crypto.getRandomValues(taskId);
@@ -129,6 +154,13 @@ export async function getExtendedMetadata(
       );
       error.status = response.status;
       error.retryAfterMs = parseRetryAfter(response.headers?.get?.('retry-after'));
+      if (response.status === 429) {
+        const cooldown = Math.max(error.retryAfterMs || 0, RATE_LIMIT_MIN_MS);
+        extendedMetadataBlockedUntil = Math.max(
+          extendedMetadataBlockedUntil,
+          Date.now() + cooldown,
+        );
+      }
       throw error;
     }
 

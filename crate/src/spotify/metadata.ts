@@ -29,6 +29,7 @@ import {
   getExtendedMetadata,
   getSpotifyAuthHeaders,
   parseRetryAfter,
+  resetExtendedMetadataBackoff,
 } from './client.ts';
 import { EXTENSION_KIND } from './protobuf.ts';
 import { fetchAudioAttributesSingle, getAudioAttributesDetailed } from './audioAttributes.ts';
@@ -47,6 +48,7 @@ const CIRCUIT_TRIP_STATUSES = new Set([401, 403, 404, 429]);
 
 let audioFeaturesBlockedUntil = 0;
 const inFlight = new Map();
+let warnedPersistFailed = false;
 
 export function isAudioFeaturesCircuitOpen(now: any = Date.now()) {
   return now < audioFeaturesBlockedUntil;
@@ -55,6 +57,18 @@ export function isAudioFeaturesCircuitOpen(now: any = Date.now()) {
 export function resetMetadataState() {
   audioFeaturesBlockedUntil = 0;
   inFlight.clear();
+  warnedPersistFailed = false;
+  resetExtendedMetadataBackoff();
+}
+
+/** Write records through to IndexedDB. A failure costs only persistence, so it is said once. */
+async function persistRecords(items) {
+  if (await idb.setMany(items)) return;
+  if (warnedPersistFailed) return;
+  warnedPersistFailed = true;
+  console.warn(
+    'Diaton: could not save track data to IndexedDB; it is kept in memory for this session only',
+  );
 }
 
 function tripAudioFeaturesCircuit(status, retryAfterMs) {
@@ -250,6 +264,8 @@ function mergeTrackRecord(id, existing, feature, attr, meta, now) {
   let merged;
   if (feature) {
     merged = DjTrackInfo.fromQueries(feature, meta ?? {});
+    if (hasValidKey(merged)) merged.keySource = 'features';
+    if (hasValidTempo(merged)) merged.tempoSource = 'features';
   } else if (prev) {
     merged = {
       ...prev,
@@ -294,18 +310,15 @@ function mergeTrackRecord(id, existing, feature, attr, meta, now) {
   // AUDIO_ATTRIBUTES_V2 is Spotify's current analysis, the key and BPM its own Mix view shows, so it
   // wins wherever it has a value. audio-features (the Echo Nest-era endpoint) disagreed with it on
   // most tracks, and fills in only what it lacks, along with energy and the other descriptors.
-  let usedAttributes = false;
   if (attr) {
     if (hasValidKey(attr)) {
       merged.key = attr.key;
       merged.mode = attr.mode;
       merged.keySource = 'attributes';
-      usedAttributes = true;
     }
     if (hasValidTempo(attr)) {
       merged.tempo = Math.round(attr.tempo);
       merged.tempoSource = 'attributes';
-      usedAttributes = true;
     }
   }
 
@@ -320,18 +333,23 @@ function mergeTrackRecord(id, existing, feature, attr, meta, now) {
     }
   }
 
-  // Assign final source provenance.
-  const hasAnalysis = hasValidKey(merged) || hasValidTempo(merged);
-  if (usedAttributes || (!feature && prev?.source === 'audio-attributes-v2' && hasAnalysis)) {
-    merged.source = 'audio-attributes-v2';
-  } else if (feature && hasAnalysis) {
-    merged.source = 'audio-features';
-  } else if (prev?.source === 'audio-features' && hasAnalysis) {
-    merged.source = 'audio-features';
-  } else if (hasAnalysis) {
-    merged.source = prev?.source || 'audio-features';
-  } else {
+  // Assign final source provenance. `source` labels the key, since that is what the chip and its
+  // popover describe; tempo decides only when there is no key. A value carried forward from a record
+  // written before these fields existed has no origin of its own, so that record's label stands.
+  const keyKnown = hasValidKey(merged);
+  const tempoKnown = hasValidTempo(merged);
+  if (!keyKnown) delete merged.keySource;
+  if (!tempoKnown) delete merged.tempoSource;
+  const origin = keyKnown ? merged.keySource : merged.tempoSource;
+  if (!keyKnown && !tempoKnown) {
     merged.source = 'none';
+  } else if (origin === 'attributes') {
+    merged.source = 'audio-attributes-v2';
+  } else if (origin === 'features') {
+    merged.source = 'audio-features';
+  } else {
+    merged.source =
+      prev?.source === 'audio-attributes-v2' ? 'audio-attributes-v2' : 'audio-features';
   }
 
   merged.v = CACHE_SCHEMA_VERSION;
@@ -412,7 +430,7 @@ async function fetchNetworkBatch(idsToFetch, { signal }: any = {}) {
   }
 
   if (idbUpdates.length > 0) {
-    await idb.setMany(idbUpdates);
+    await persistRecords(idbUpdates);
   }
 }
 
@@ -433,20 +451,26 @@ export async function getTrackInfoBatch(ids, { signal }: any = {}) {
   // 2. Hydrate from IndexedDB.
   if (needsIdb.length > 0 && !signal?.aborted) {
     const fromIdb: any = await idb.getMany(needsIdb);
+    const expired = [];
     for (const item of fromIdb) {
       if (isNegativeMiss(item.val)) {
         if (!isNegativeExpired(item.val, now)) {
           setNegativeMiss(item.id, item.val);
+        } else {
+          expired.push(item.id);
         }
       } else if (isInfoComplete(item.val) || !trackDb[item.id]) {
         trackDb[item.id] = item.val;
       }
     }
+    // An expired miss is never read again; if the track still has no analysis a new one replaces it.
+    if (expired.length > 0) await idb.deleteMany(expired);
   }
 
   // 3. Split remaining work into already-in-flight IDs vs fresh IDs to fetch now.
   const waitingOn = [];
   const idsToFetch = [];
+  const joinedIds = [];
 
   for (const id of uniqueIds) {
     if (isInfoComplete(trackDb[id])) continue;
@@ -454,33 +478,55 @@ export async function getTrackInfoBatch(ids, { signal }: any = {}) {
     const existingFlight = inFlight.get(id);
     if (existingFlight) {
       waitingOn.push(existingFlight);
+      joinedIds.push(id);
     } else {
       idsToFetch.push(id);
     }
   }
 
   // 4. Launch coalesced network fetch for fresh IDs.
-  if (idsToFetch.length > 0 && !signal?.aborted) {
+  const launch = (batchIds) => {
     const batchPromise = (async () => {
       try {
-        await fetchNetworkBatch(idsToFetch, { signal });
+        await fetchNetworkBatch(batchIds, { signal });
       } catch (error) {
         if (error?.name !== 'AbortError') {
           console.error('Diaton: Error fetching batch track info:', error);
         }
       } finally {
-        for (const id of idsToFetch) inFlight.delete(id);
+        for (const id of batchIds) inFlight.delete(id);
       }
     })();
 
-    for (const id of idsToFetch) {
+    for (const id of batchIds) {
       inFlight.set(id, batchPromise);
     }
-    waitingOn.push(batchPromise);
+    return batchPromise;
+  };
+
+  if (idsToFetch.length > 0 && !signal?.aborted) {
+    waitingOn.push(launch(idsToFetch));
   }
 
   if (waitingOn.length > 0) {
     await Promise.allSettled(waitingOn);
+  }
+
+  // 5. A batch we joined ran under its starter's signal, so navigation may have aborted it although
+  // this caller is still waiting. Ask once more, under our own signal, for what it left unresolved:
+  // one pass and no loop, so a request that keeps failing is not hammered.
+  if (joinedIds.length > 0 && !signal?.aborted) {
+    const retryNow = Date.now();
+    const retryWaits = new Set();
+    const retryIds = [];
+    for (const id of joinedIds) {
+      if (isInfoComplete(trackDb[id]) || getNegativeMiss(id, retryNow)) continue;
+      // Another waiter of the same batch got here first; its fetch covers this id too.
+      if (inFlight.has(id)) retryWaits.add(inFlight.get(id));
+      else retryIds.push(id);
+    }
+    if (retryIds.length > 0) retryWaits.add(launch(retryIds));
+    if (retryWaits.size > 0) await Promise.allSettled([...retryWaits]);
   }
 
   return ids.map((id) => trackDb[id] ?? null);
@@ -511,6 +557,23 @@ export async function getTrackSourceComparison(id, { signal }: any = {}) {
     cached && attributes && hasValidTempo(cached) && hasValidTempo(attributes)
       ? Math.abs(Math.round(cached.tempo) - Math.round(attributes.tempo))
       : null;
+
+  // Keep the reading: it is the better source, and dropping it would leave the row showing the older
+  // estimate and ask again on every hover. The comparison above is against what was cached before.
+  const current = trackDb[id];
+  if (attributes && current && !isNegativeMiss(current)) {
+    const addsKey = hasValidKey(attributes) && current.keySource !== 'attributes';
+    const addsTempo = hasValidTempo(attributes) && current.tempoSource !== 'attributes';
+    if (addsKey || addsTempo) {
+      const merged = mergeTrackRecord(id, current, null, attributes, null, Date.now());
+      // Only mixing data was asked, so the record keeps its age and schema version: whatever was
+      // due to be fetched again for the other sources still is.
+      merged.fetchedAt = current.fetchedAt;
+      merged.v = current.v;
+      trackDb[id] = merged;
+      await persistRecords([{ id, val: merged }]);
+    }
+  }
 
   return {
     id,

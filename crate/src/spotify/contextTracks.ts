@@ -13,6 +13,8 @@ import { hasActiveNegativeMiss, onCacheCleared, trackDb } from '../data/trackCac
 const CHUNK = 100;
 const PAGE_SIZE = 200;
 const MAX_PAGES = 100;
+// Leading tracks compared to tell a repeated first page from a track that merely recurs.
+const HEAD_SAMPLE = 5;
 
 let cache = null; // { key, tracks }
 
@@ -54,7 +56,7 @@ function normalise(item, fallbackAlbum: any = '') {
 async function paginate(fetchPage, { signal }: any = {}) {
   const all = [];
   let offset = 0;
-  let firstPageHead = null;
+  let firstPage = null; // { length, head }
 
   for (let page = 0; page < MAX_PAGES; page += 1) {
     throwIfAborted(signal);
@@ -64,10 +66,17 @@ async function paginate(fetchPage, { signal }: any = {}) {
     const items = result?.items ?? [];
     if (!Array.isArray(items) || items.length === 0) break;
 
-    const headUri = (items[0]?.track ?? items[0])?.uri ?? null;
+    // One matching track proves nothing: a playlist may hold the same track at 0 and at 200. An API
+    // that ignored `offset` returns the first page whole, so its length and several leading tracks
+    // must all match.
+    const head = items.slice(0, HEAD_SAMPLE).map((item) => (item?.track ?? item)?.uri ?? null);
     if (page === 0) {
-      firstPageHead = headUri;
-    } else if (headUri && headUri === firstPageHead) {
+      firstPage = { length: items.length, head };
+    } else if (
+      items.length === firstPage.length &&
+      head.some(Boolean) &&
+      head.every((uri, index) => uri === firstPage.head[index])
+    ) {
       // Underlying API ignored `offset` and returned page 0 again; stop rather than looping.
       break;
     }
@@ -183,7 +192,8 @@ function fromDom() {
 
 /**
  * Everything on the current page, each track carrying its key/tempo record as `info`, or `null`
- * when Spotify has none. Every track is returned, analysed or not, so a caller can say how many it
+ * when Spotify has none. The array's `renderedOnly` is true when the page could not be listed and
+ * the result is just the rows on screen. Every track is returned, analysed or not, so a caller can say how many it
  * had to leave out. Results are cached per pathname so reopening the set builder is instant.
  *
  * The records are held on the tracks themselves, not read back from `trackDb`: that cache is a
@@ -204,7 +214,9 @@ export async function loadContextTracks({ onProgress, signal }: any = {}) {
   }
   throwIfAborted(signal);
 
-  if (tracks.length === 0) tracks = fromDom();
+  // The client could not list this page, so all there is to go on is what it has rendered.
+  const renderedOnly = tracks.length === 0;
+  if (renderedOnly) tracks = fromDom();
 
   // De-duplicate: the same track can appear twice in a playlist.
   const seen = new Set();
@@ -237,7 +249,10 @@ export async function loadContextTracks({ onProgress, signal }: any = {}) {
   throwIfAborted(signal);
   onProgress?.({ done: missing.length, total: missing.length });
 
-  const enriched = tracks.map((track) => ({ ...track, info: infoById.get(track.id) ?? null }));
+  const enriched: any = tracks.map((track) => ({ ...track, info: infoById.get(track.id) ?? null }));
+  // Said outright, so a caller that needs the whole list (a count, say) never has to guess from the
+  // shape of the tracks whether it got one. Not enumerable: the array still spreads and maps as-is.
+  Object.defineProperty(enriched, 'renderedOnly', { value: renderedOnly });
 
   // A track with no record and no "Spotify has nothing" marker is one whose request failed. Caching
   // the list then would keep it missing until the page changes, so only a settled list is kept.
