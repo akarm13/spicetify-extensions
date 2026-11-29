@@ -340,3 +340,73 @@ test('CSV cells cannot run as formulas, and control characters never reach an ex
   // eslint-disable-next-line no-control-regex
   assert.ok(!/[\u0000\u0008\t]/.test(exportM3U8(hostile)));
 });
+
+test('ordering has no size cliff: 120 tracks cost about what 121 do, and the result is deterministic', () => {
+  // The search span used to be uncapped up to 120 tracks, which took over a second on the main
+  // thread there and a tenth of that at 121. Work is counted, not timed, so a busy machine cannot
+  // fail this: every pair score reads both tracks' `camelot` once.
+  let reads = 0;
+  const make = (n) => {
+    let seed = 7;
+    const next = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    return Array.from({ length: n }, (_, i) => {
+      const code = `${1 + Math.floor(next() * 12)}${next() < 0.5 ? 'A' : 'B'}`;
+      const item = track(null, 90 + Math.floor(next() * 60), `n${i}`, Math.floor(next() * 100));
+      Object.defineProperty(item, 'camelot', {
+        enumerable: true,
+        get() {
+          reads += 1;
+          return code;
+        },
+      });
+      return item;
+    });
+  };
+  const counted = (tracks, arc) => {
+    reads = 0;
+    const order = orderSet(tracks, { arc });
+    return { order, reads };
+  };
+
+  for (const arc of ['smooth', 'warmup-peak']) {
+    const at120 = counted(make(120), arc);
+    const at121 = counted(make(121), arc);
+    // No pair is scored more than once per phase: at most n² reads to build the first order and
+    // 2n² to improve it. Uncapped, 120 tracks took millions.
+    assert.ok(at120.reads <= 3 * 120 * 120, `${arc}: ${at120.reads} reads at 120 tracks`);
+    assert.ok(
+      at120.reads < at121.reads * 1.5,
+      `${arc}: ${at120.reads} reads at 120 tracks against ${at121.reads} at 121`,
+    );
+
+    // And the search itself is the same size either side of the old threshold. Best of three, one
+    // against the other, so a slow or busy machine slows both; uncapped, 120 was ten times 121.
+    const fastest = (n) => {
+      let best = Infinity;
+      for (let run = 0; run < 3; run += 1) {
+        const tracks = make(n);
+        const started = performance.now();
+        orderSet(tracks, { arc });
+        best = Math.min(best, performance.now() - started);
+      }
+      return best;
+    };
+    const ms121 = fastest(121);
+    const ms120 = fastest(120);
+    assert.ok(
+      ms120 < ms121 * 4 + 5,
+      `${arc}: 120 tracks took ${ms120.toFixed(1)} ms against ${ms121.toFixed(1)} ms for 121`,
+    );
+
+    assert.equal(new Set(at120.order.map((t) => t.uri)).size, 120);
+    assert.deepEqual(
+      orderSet(make(120), { arc }).map((t) => t.uri),
+      at120.order.map((t) => t.uri),
+    );
+    // Still a real improvement on the list as given, not just a fast shuffle.
+    assert.ok(scoreOrder(at120.order, { arc }) > scoreOrder(make(120), { arc }));
+  }
+});

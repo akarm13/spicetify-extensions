@@ -1,6 +1,7 @@
 import { mixesWith, pitchPercent } from '../music/mixing.ts';
 import { camelotFromKey, normalizeCamelot } from '../music/theory.ts';
 import { trackDb } from '../data/trackCache.ts';
+import { loadContextTracks } from '../spotify/contextTracks.ts';
 import { compactKeyLabel } from '../ui/chip.ts';
 
 /**
@@ -13,6 +14,10 @@ import { compactKeyLabel } from '../ui/chip.ts';
  *
  * Clicking the Now Playing key badge toggles live "Match Now Playing" filtering that automatically
  * follows track changes.
+ *
+ * The header names the active filter and, once the whole list has been read in the background, how
+ * many of its tracks match. The rendered rows are never counted: there are only a few dozen of them
+ * and the number would change with every scroll.
  */
 
 const DIMMED = 'crate-dimmed';
@@ -23,6 +28,14 @@ let activeTempo = null;
 let activePitchWindow = DEFAULT_PITCH_WINDOW;
 let matchNowPlaying = false;
 let filterController = null;
+
+// The header's match count is over the whole list, never the few dozen rows the client has
+// rendered: `countFor` names the filter and page the number belongs to, `matchCount` is null until
+// the full list has been read (and stays null if it cannot be).
+let countFor = null;
+let matchCount = null;
+let countController = null;
+let headerTimer = null;
 
 function normalizeTempo(value) {
   const n = Number(value);
@@ -144,7 +157,11 @@ export function syncNowPlayingFilter(code, tempo: any = null) {
 }
 
 export function clearFilter({ keepMatchNowPlaying = false }: any = {}) {
-  if (keepMatchNowPlaying && matchNowPlaying) return;
+  if (keepMatchNowPlaying && matchNowPlaying) {
+    // Navigation keeps Match Now Playing on, but the count belonged to the page just left.
+    resetMatchCount();
+    return;
+  }
   matchNowPlaying = false;
   setFilter(null);
 }
@@ -159,20 +176,83 @@ function updateChipPressedState() {
   }
 }
 
-function formatHeaderText(matchCount, totalRows) {
+function formatHeaderText() {
   if (!activeCode) {
     return matchNowPlaying ? 'Diaton · Now Playing' : 'Diaton';
   }
   // The key the way the badges below print it, so a Key-only setup never sees a Camelot code here.
   const parts = ['Diaton', compactKeyLabel(activeCode)];
   if (activeTempo != null) parts.push(`±${activePitchWindow}%`);
-  if (totalRows > 0) parts.push(String(matchCount));
+  if (matchCount != null) parts.push(String(matchCount));
   return parts.join(' · ');
 }
 
-function updateHeader(matchCount: any = 0, totalRows: any = 0) {
+function currentPathname() {
+  try {
+    return String((globalThis as any).Spicetify?.Platform?.History?.location?.pathname ?? '');
+  } catch {
+    return '';
+  }
+}
+
+function resetMatchCount() {
+  if (countController) {
+    countController.abort();
+    countController = null;
+  }
+  countFor = null;
+  matchCount = null;
+}
+
+/**
+ * Counts matches over the whole list in the background, once per filter and page. Cancelled when
+ * the filter changes or clears and when the page changes; a failed or partial read shows no number.
+ */
+function syncMatchCount() {
+  if (!activeCode) {
+    resetMatchCount();
+    return;
+  }
+  const wanted = [activeCode, activeTempo, activePitchWindow, currentPathname()].join('|');
+  if (wanted === countFor) return;
+
+  resetMatchCount();
+  countFor = wanted;
+  const controller = new AbortController();
+  countController = controller;
+
+  // Not an async function: a missing client API must reject here, not throw into the caller.
+  Promise.resolve()
+    .then(() => loadContextTracks({ signal: controller.signal }))
+    .then((tracks) => {
+      if (controller.signal.aborted || countFor !== wanted) return;
+      countController = null;
+      // On a page the client cannot list, the loader hands back only the rendered rows, and
+      // counting those would be the number this header must never show.
+      if (!Array.isArray(tracks) || tracks.length === 0 || (tracks as any).renderedOnly) return;
+      // The same record a row is dimmed by when it is still in memory, else the one it loaded with.
+      matchCount = tracks.filter((track) => matchesFilter(trackDb[track.id] ?? track.info)).length;
+      updateHeader();
+    })
+    .catch(() => {
+      // Aborted, or the list could not be read: the header keeps its label without a number.
+      if (countController === controller) countController = null;
+    });
+}
+
+/** One header and chip refresh for a burst of row renders, instead of a document query per row. */
+function scheduleHeaderUpdate() {
+  if (headerTimer !== null) return;
+  headerTimer = setTimeout(() => {
+    headerTimer = null;
+    updateHeader();
+    updateChipPressedState();
+  }, 0);
+}
+
+function updateHeader() {
   const isActive = Boolean(activeCode || matchNowPlaying);
-  const text = formatHeaderText(matchCount, totalRows);
+  const text = formatHeaderText();
 
   for (const label of queryAll('.crateHeaderCol .crateheader')) {
     // Setting identical text still replaces its node and wakes the track-list observer.
@@ -198,53 +278,40 @@ function updateHeader(matchCount: any = 0, totalRows: any = 0) {
   }
 }
 
-/** Applies the active filter to a single rendered track row and refreshes the header match count. */
+/**
+ * Applies the active filter to a single rendered track row. This runs on every row render, so it
+ * touches only that row; the header and the chips' pressed state follow in one batched update.
+ */
 export function applyFilterToRow(row) {
   if (!row) return;
   if (!activeCode) {
     row.classList?.remove?.(DIMMED);
-    updateHeader(0, 0);
-    updateChipPressedState();
-    return;
+  } else {
+    const uri = row.dataset?.crateUri;
+    const id = uri ? uri.split(':')[2] : null;
+    const info = id ? trackDb[id] : null;
+    row.classList?.toggle?.(DIMMED, !matchesFilter(info));
   }
-
-  const uri = row.dataset?.crateUri;
-  const id = uri ? uri.split(':')[2] : null;
-  const info = id ? trackDb[id] : null;
-  row.classList?.toggle?.(DIMMED, !matchesFilter(info));
-
-  const rows = queryAll(ROW_SELECTOR);
-  let matches = 0;
-  for (const item of rows) {
-    if (!item.classList?.contains?.(DIMMED)) matches += 1;
-  }
-  updateHeader(matches, rows.length);
-  updateChipPressedState();
+  scheduleHeaderUpdate();
 }
 
 /** Applies the current filter to whatever rows are in the DOM. Safe to call often. */
 export function refreshFilter() {
-  let totalRows = 0;
-  let matchCount = 0;
-
   if (!activeCode) {
     for (const row of queryAll(`.${DIMMED}`)) {
       row.classList?.remove?.(DIMMED);
     }
   } else {
-    const rows = queryAll(ROW_SELECTOR);
-    totalRows = rows.length;
-    for (const row of rows) {
+    for (const row of queryAll(ROW_SELECTOR)) {
       const uri = row.dataset?.crateUri;
       const id = uri ? uri.split(':')[2] : null;
       const info = id ? trackDb[id] : null;
-      const match = matchesFilter(info);
-      row.classList?.toggle?.(DIMMED, !match);
-      if (match) matchCount += 1;
+      row.classList?.toggle?.(DIMMED, !matchesFilter(info));
     }
   }
 
-  updateHeader(matchCount, totalRows);
+  syncMatchCount();
+  updateHeader();
   updateChipPressedState();
 }
 
@@ -260,6 +327,11 @@ function activateChip(chip, { shiftKey = false }: any = {}) {
 }
 
 export function disposeKeyFilter() {
+  resetMatchCount();
+  if (headerTimer !== null) {
+    clearTimeout(headerTimer);
+    headerTimer = null;
+  }
   if (filterController) {
     filterController.abort();
     filterController = null;

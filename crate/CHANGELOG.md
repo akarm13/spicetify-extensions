@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased
+
+### Keyboard and screen readers
+
+- Tab now moves past a key badge. Closing the popover put focus back on the badge, which opened the
+  popover again, so the only way on was Escape, and Escape had the same loop.
+- The set builder and planner panels take focus when they open and keep it on the control you used
+  after each change, instead of dropping it to the page. Progress and the clash count are announced.
+
+### The filter and Next Up agree
+
+- A −2 move is "workable" everywhere. Next Up called it a good mix while the filter dimmed the same
+  track; both now use the list the popover shows under "Mixes with".
+- The number in the column header is the count for the whole list, read in the background. It used
+  to count only the few dozen rows on screen and changed as you scrolled. Until the list is read,
+  and on pages that cannot be listed, there is no number.
+- A row reused for a podcast episode or a local file no longer stays dimmed.
+
+### Build a set
+
+- **Undo** takes the track back out of Spotify's queue as well as out of the set.
+- Ordering a long list no longer freezes Spotify: 120 tracks took over a second and now take about
+  30 ms, for the same quality of order.
+
+### Key and tempo data
+
+- Diaton backs off for a minute or more when Spotify rate-limits track details, as it already did
+  for the older analysis source, and stops sending requests into the limit while you scroll.
+- Now Playing and the set builder no longer come up empty when you change page while their track
+  was still loading as part of the list's batch.
+- The reading the key popover fetches is kept, so the row shows it too and it is not fetched again
+  on every hover. The popover's note about where a key came from is right when only the tempo came
+  from Spotify's mixing data.
+- Playlists whose track at position 201 (or 401, ...) is also their first track load in full.
+- Memory is released for playlists you have left, and expired "no data" records are removed from
+  the cache.
+- If Diaton cannot start it says so, and one failed menu no longer stops the column from loading.
+
+### Downloads
+
+- Starting the helper twice no longer disturbs a download in progress: the second copy exits with
+  a message and touches nothing.
+- **Sign in to Tidal** cannot hang for good when tiddl prints nothing; it gives up after 20 seconds
+  and can be tried again.
+- A FLAC request after an AIFF one returns a FLAC, and a track is no longer matched to a file whose
+  Tidal ID merely contains its own.
+- An AIFF download no longer leaves the FLAC it was made from beside it, where Rekordbox imported
+  both. A FLAC you had downloaded before is kept, and an AIFF you already have is not replaced.
+- AIFF tags are written as ID3v2.3, which Rekordbox and older CDJs read reliably.
+- Diaton waits while a download is making progress, up to 20 minutes, instead of reporting a
+  failure after five while the helper carried on. Fetching a finished file allows ten minutes.
+- A token left in settings from a remote bridge is no longer sent to the local helper, and a
+  download link from the bridge is used only if it is a web link.
+- The helper no longer logs every status poll, and a malformed token or an unread request body can
+  no longer upset the connection.
+- The systemd and Docker instructions in [docs/BRIDGE.md](docs/BRIDGE.md) now work as written.
+
 ## v1.0.2
 
 ### Nothing goes missing without a word

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { trackDb } from '../src/data/trackCache.ts';
+import { clearContextCache } from '../src/spotify/contextTracks.ts';
 import {
+  applyFilterToRow,
   clearFilter,
   getActiveFilter,
   getFilterState,
@@ -74,12 +76,45 @@ test('refreshing the filter only replaces header text when the displayed key cha
   assert.deepEqual(replacements, ['Diaton · 8A', 'Diaton']);
 });
 
-test('combined key + ±6% BPM filter supports half/double-time and updates header match count', (t) => {
+/** Lets the background list read and the batched header update run. */
+const settle = async () => {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+/** A playlist page whose full contents the client can enumerate, as `loadContextTracks` reads it. */
+function installPlaylist(t, pathname, ids, getContents = null) {
+  const items = ids.map((id) => ({
+    uri: `spotify:track:${id}`,
+    name: id,
+    artists: [{ name: 'Artist' }],
+  }));
+  globalThis.Spicetify = {
+    Platform: {
+      History: { location: { pathname } },
+      PlaylistAPI: {
+        getContents: getContents ?? (async () => ({ items, totalLength: items.length })),
+      },
+    },
+  };
+  clearContextCache();
+  t.after(() => {
+    clearContextCache();
+    delete globalThis.Spicetify;
+  });
+  return items;
+}
+
+test('combined key + ±6% BPM filter supports half/double-time and counts the whole list', async (t) => {
   // 8A = A minor (key 9, mode 0); 9A = E minor (key 4, mode 0); 2A = E♭ minor (key 3, mode 0)
   trackDb.t1 = { key: 9, mode: 0, tempo: 128 }; // 8A, exact BPM
   trackDb.t2 = { key: 4, mode: 0, tempo: 65 }; // 9A (+1), double-time 130 (+1.56%) -> match
   trackDb.t3 = { key: 4, mode: 0, tempo: 142 }; // 9A (+1), +10.9% -> BPM clash
   trackDb.t4 = { key: 3, mode: 0, tempo: 128 }; // 2A (tritone) -> key clash
+  // Further down the playlist, not rendered: the list is virtualized.
+  trackDb.t5 = { key: 9, mode: 0, tempo: 126 }; // 8A -> match
+  trackDb.t6 = { key: 0, mode: 1, tempo: 127 }; // 8B (relative) -> match
+  trackDb.t7 = { key: 3, mode: 0, tempo: 127 }; // 2A -> key clash
+  installPlaylist(t, '/playlist/filter-count', ['t1', 't2', 't3', 't4', 't5', 't6', 't7']);
 
   const rows = [
     makeRow('spotify:track:t1'),
@@ -106,10 +141,17 @@ test('combined key + ±6% BPM filter supports half/double-time and updates heade
     delete trackDb.t2;
     delete trackDb.t3;
     delete trackDb.t4;
+    delete trackDb.t5;
+    delete trackDb.t6;
+    delete trackDb.t7;
     delete globalThis.document;
   });
 
   setFilter('8A', { tempo: 128 });
+
+  // Until the whole list has been read there is no number: two of the four rendered rows match,
+  // and "2" would read like a playlist total.
+  assert.equal(label.textContent, 'Diaton · 8A · ±6%');
 
   assert.equal(matchesFilter(trackDb.t1), true);
   assert.equal(matchesFilter(trackDb.t2), true);
@@ -121,7 +163,8 @@ test('combined key + ±6% BPM filter supports half/double-time and updates heade
   assert.equal(rows[2].classList.contains('crate-dimmed'), true);
   assert.equal(rows[3].classList.contains('crate-dimmed'), true);
 
-  assert.equal(label.textContent, 'Diaton · 8A · ±6% · 2');
+  await settle();
+  assert.equal(label.textContent, 'Diaton · 8A · ±6% · 4', 'matches over all seven tracks');
   assert.equal(header.getAttribute('data-filter-active'), 'true');
 
   clearFilter();
@@ -133,7 +176,7 @@ test('combined key + ±6% BPM filter supports half/double-time and updates heade
   );
 });
 
-test('the match count and dimming skip key chips that share the row attribute', (t) => {
+test('dimming skips key chips that share the row attribute, and rendered rows are never counted', async (t) => {
   trackDb.c1 = { key: 9, mode: 0, tempo: 124 }; // 8A
   trackDb.c2 = { key: 3, mode: 0, tempo: 124 }; // 2A, clashes with 8A
 
@@ -169,8 +212,10 @@ test('the match count and dimming skip key chips that share the row attribute', 
   });
 
   setFilter('8A');
+  await settle();
 
-  assert.equal(label.textContent, 'Diaton · 8A · 1');
+  // No client list here, so the full list cannot be read: the label stands without a number.
+  assert.equal(label.textContent, 'Diaton · 8A');
   assert.equal(rows[1].classList.contains('crate-dimmed'), true);
   assert.equal(
     chips.some((chip) => chip.classList.contains('crate-dimmed')),
@@ -227,4 +272,105 @@ test('Match Now Playing toggles, follows songchange via syncNowPlayingFilter, an
   assert.equal(getActiveFilter(), null);
   assert.equal(getFilterState().matchNowPlaying, false);
   assert.equal(npChip.attrs.get('aria-pressed'), 'false');
+});
+
+test('a page the client cannot enumerate shows no count, since that list is only the rendered rows', async (t) => {
+  trackDb.d1 = { key: 9, mode: 0, tempo: 124 }; // 8A
+  const { label } = makeHeader();
+  const row = { ...makeRow('spotify:track:d1'), querySelector: () => null };
+  globalThis.Spicetify = { Platform: { History: { location: { pathname: '/artist/someone' } } } };
+  globalThis.document = {
+    querySelectorAll: (selector) => {
+      if (selector === '.crateHeaderCol .crateheader') return [label];
+      if (selector === '[data-crate-uri]' || selector === ROW_SELECTOR) return [row];
+      return [];
+    },
+  };
+  clearContextCache();
+  t.after(() => {
+    clearFilter();
+    clearContextCache();
+    delete trackDb.d1;
+    delete globalThis.Spicetify;
+    delete globalThis.document;
+  });
+
+  setFilter('8A');
+  await settle();
+  assert.equal(label.textContent, 'Diaton · 8A');
+});
+
+test('clearing the filter aborts the background count, and a late list never writes a number', async (t) => {
+  trackDb.a1 = { key: 9, mode: 0, tempo: 124 };
+  const { label } = makeHeader();
+  let release;
+  let reads = 0;
+  const items = installPlaylist(t, '/playlist/filter-abort', ['a1'], () => {
+    reads += 1;
+    return new Promise((resolve) => {
+      release = () => resolve({ items, totalLength: items.length });
+    });
+  });
+  globalThis.document = {
+    querySelectorAll: (selector) => (selector === '.crateHeaderCol .crateheader' ? [label] : []),
+  };
+  t.after(() => {
+    clearFilter();
+    delete trackDb.a1;
+    delete globalThis.document;
+  });
+
+  setFilter('8A');
+  await settle();
+  assert.equal(reads, 1, 'switching a filter on reads the full list');
+  assert.equal(label.textContent, 'Diaton · 8A');
+
+  clearFilter();
+  release();
+  await settle();
+  assert.equal(label.textContent, 'Diaton');
+
+  // The same filter again reads the list afresh and shows its count.
+  setFilter('8A');
+  await settle();
+  release();
+  await settle();
+  assert.equal(label.textContent, 'Diaton · 8A · 1');
+});
+
+test('a row render touches only its row; the header refresh is batched', async (t) => {
+  trackDb.r1 = { key: 9, mode: 0, tempo: 124 }; // 8A
+  trackDb.r2 = { key: 3, mode: 0, tempo: 124 }; // 2A
+  const { label } = makeHeader();
+  let queries = 0;
+  globalThis.document = {
+    querySelectorAll: (selector) => {
+      queries += 1;
+      return selector === '.crateHeaderCol .crateheader' ? [label] : [];
+    },
+  };
+  t.after(() => {
+    clearFilter();
+    delete trackDb.r1;
+    delete trackDb.r2;
+    delete globalThis.document;
+  });
+
+  setFilter('8A');
+  await settle();
+  queries = 0;
+
+  const rows = [];
+  for (let i = 0; i < 40; i += 1) {
+    const row = makeRow(`spotify:track:${i % 2 ? 'r2' : 'r1'}`);
+    rows.push(row);
+    applyFilterToRow(row);
+  }
+  assert.equal(queries, 0, 'rendering rows must not query the document');
+  assert.equal(rows[0].classList.contains('crate-dimmed'), false);
+  assert.equal(rows[1].classList.contains('crate-dimmed'), true);
+
+  await settle();
+  assert.ok(queries > 0 && queries <= 3, `one batched refresh for 40 rows, saw ${queries} queries`);
+  assert.equal(label.textContent, 'Diaton · 8A');
 });

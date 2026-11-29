@@ -81,7 +81,10 @@ export function mixableSet(code) {
   return [normalized, ...neighbours.adjacent, neighbours.relative, neighbours.energy];
 }
 
-/** True when two tracks can be mixed without clashing keys. Unknown keys never match. */
+/**
+ * True when two keys mix. Unknown keys never match. This is the one definition of "mixes with":
+ * the filter dims by it and `assessTransition` grants its top level by it.
+ */
 export function mixesWith(fromCode, toCode) {
   const set = mixableSet(fromCode);
   const target = normalizeCamelot(toCode);
@@ -270,7 +273,10 @@ export function assessTransition(from, to) {
     if (meterMismatch || keyFit < 0.45 || (tempoMatch !== null && absPct > 8)) {
       level = 'clash';
       reason = meterMismatch ? 'meter' : keyFit < 0.45 ? 'key' : 'tempo';
-    } else if (keyFit >= 0.7 && (tempoMatch === null || absPct <= 6)) {
+    } else if (mixesWith(fromCode, toCode) && (tempoMatch === null || absPct <= 6)) {
+      // "Good mix" is exactly what the filter keeps and the popover lists under "Mixes with": the
+      // same key, ±1, the relative and +2. A −2 drop ranks as high as +2 but is not on that list,
+      // so it reads as workable here instead of being praised in Next Up and dimmed in the list.
       level = 'great';
     } else {
       level = 'ok';

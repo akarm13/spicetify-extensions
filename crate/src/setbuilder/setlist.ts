@@ -47,6 +47,7 @@ const PLAY_ICON =
 export function previewButton(uri) {
   const button = el('button', 'crate-btn crate-btn--ghost crate-btn--icon');
   button.type = 'button';
+  button.dataset.crateFocus = `preview:${uri}`;
   button.innerHTML = PLAY_ICON;
   button.title = 'Preview';
   button.setAttribute('aria-label', 'Preview');
@@ -91,6 +92,26 @@ export async function queueTracks(uris) {
     return false;
   } catch (error) {
     notify(`Could not queue tracks: ${error.message}`, true);
+    return false;
+  }
+}
+
+/**
+ * Take tracks back out of Spotify's playback queue, for undoing an add. Fails soft: an older client
+ * without the API leaves the queue as it is and says so.
+ */
+export async function unqueueTracks(uris) {
+  const list = (Array.isArray(uris) ? uris : [uris]).filter(Boolean);
+  if (list.length === 0) return false;
+  try {
+    if (typeof Spicetify?.removeFromQueue === 'function') {
+      await Spicetify.removeFromQueue(list.map((uri) => ({ uri })));
+      return true;
+    }
+    notify('This Spotify client cannot remove tracks from the queue; it is still queued', true);
+    return false;
+  } catch (error) {
+    notify(`Could not remove from the queue: ${error.message}`, true);
     return false;
   }
 }
@@ -294,13 +315,13 @@ export function tracksLeftOut(tracks, candidates) {
 function leftOutNotice(leftOut) {
   const count = leftOut.length;
   const details = el('details', 'crate-drawer__leftout');
-  details.appendChild(
-    el(
-      'summary',
-      'crate-drawer__leftout-summary',
-      `${count} track${count === 1 ? ' is' : 's are'} left out: Spotify has no key or BPM for ${count === 1 ? 'it' : 'them'}`,
-    ),
+  const summary = el(
+    'summary',
+    'crate-drawer__leftout-summary',
+    `${count} track${count === 1 ? ' is' : 's are'} left out: Spotify has no key or BPM for ${count === 1 ? 'it' : 'them'}`,
   );
+  summary.dataset.crateFocus = 'leftout';
+  details.appendChild(summary);
   const list = el('ul', 'crate-drawer__leftout-list');
   for (const track of leftOut) {
     list.appendChild(
@@ -408,6 +429,7 @@ export function buildExportButtons(getOrder, playlistName) {
 
   const m3uBtn = el('button', 'crate-btn crate-btn--ghost', 'M3U8');
   m3uBtn.type = 'button';
+  m3uBtn.dataset.crateFocus = 'export:m3u8';
   exportWithFiles(
     m3uBtn,
     'm3u8',
@@ -417,6 +439,7 @@ export function buildExportButtons(getOrder, playlistName) {
 
   const xmlBtn = el('button', 'crate-btn crate-btn--ghost', 'Rekordbox XML');
   xmlBtn.type = 'button';
+  xmlBtn.dataset.crateFocus = 'export:xml';
   exportWithFiles(
     xmlBtn,
     'xml',
@@ -426,6 +449,7 @@ export function buildExportButtons(getOrder, playlistName) {
 
   const csvBtn = el('button', 'crate-btn crate-btn--ghost', 'CSV');
   csvBtn.type = 'button';
+  csvBtn.dataset.crateFocus = 'export:csv';
   csvBtn.addEventListener('click', () => {
     triggerFileDownload(
       exportCSV(getOrder()),
@@ -436,6 +460,7 @@ export function buildExportButtons(getOrder, playlistName) {
 
   const copyBtn = el('button', 'crate-btn crate-btn--ghost', 'Copy text');
   copyBtn.type = 'button';
+  copyBtn.dataset.crateFocus = 'export:text';
   copyBtn.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(setlistText(getOrder()));
@@ -470,9 +495,9 @@ export async function openSetPlanner(uris) {
       onProgress: ({ done, total }: any) => {
         if (drawer.signal.aborted) return;
         if (total > 0) {
-          drawer.setBody(
-            el('p', 'crate-drawer__empty', `Loading track details… ${done} / ${total}`),
-          );
+          // The count goes in the subtitle, the drawer's live status line, so it is announced.
+          drawer.setSubtitle(`Loading track details… ${done} / ${total}`);
+          drawer.setBody(el('p', 'crate-drawer__empty', 'Loading track details…'));
         }
       },
     });
@@ -533,6 +558,7 @@ export async function openSetPlanner(uris) {
         preset.label,
       );
       pill.type = 'button';
+      pill.dataset.crateFocus = `arc:${preset.id}`;
       pill.setAttribute('aria-pressed', String(preset.id === arc));
       pill.addEventListener('click', () => {
         session.setArc(preset.id);
@@ -554,6 +580,7 @@ export async function openSetPlanner(uris) {
         : `Exclude ${outlierCount} outlier${outlierCount === 1 ? '' : 's'}`;
       const outlierBtn = el('button', 'crate-btn crate-btn--ghost', outlierLabel);
       outlierBtn.type = 'button';
+      outlierBtn.dataset.crateFocus = 'outliers';
       outlierBtn.addEventListener('click', () => {
         session.toggleExcludeOutliers();
         render();
@@ -585,6 +612,7 @@ export async function openSetPlanner(uris) {
       const row = el('div', 'crate-drawer__row');
       row.setAttribute('role', 'button');
       row.tabIndex = 0;
+      row.dataset.crateFocus = `row:${track.uri}`;
       row.title = 'Click to preview track';
 
       const indexNode = el('span', 'crate-picker__index', String(i + 1));
@@ -627,6 +655,7 @@ export async function openSetPlanner(uris) {
 
     const queueBtn = el('button', 'crate-btn crate-btn--primary', 'Queue in Spotify');
     queueBtn.type = 'button';
+    queueBtn.dataset.crateFocus = 'queue';
     queueBtn.addEventListener('click', async () => {
       const ok = await queueTracks(ordered.map((t) => t.uri));
       if (ok) notify(`Queued ${ordered.length} tracks in Spotify`);
@@ -634,6 +663,7 @@ export async function openSetPlanner(uris) {
 
     const saveBtn = el('button', 'crate-btn', 'Save as new playlist');
     saveBtn.type = 'button';
+    saveBtn.dataset.crateFocus = 'save';
     saveBtn.addEventListener('click', async () => {
       saveBtn.disabled = true;
       const presetLabel = ARC_PRESETS.find((p) => p.id === arc)?.label || 'Smooth';
@@ -653,6 +683,7 @@ export async function openSetPlanner(uris) {
         downloading ? `Downloading ${downloadStatus}` : 'Download set',
       );
       dlBtn.type = 'button';
+      dlBtn.dataset.crateFocus = 'download';
       dlBtn.disabled = downloading;
       activeDlBtn = dlBtn;
       dlBtn.addEventListener('click', async () => {

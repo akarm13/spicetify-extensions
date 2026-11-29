@@ -378,6 +378,12 @@ export function addInfoToTrack(track, isRecommendation: any = false) {
   if (!trackUri || !trackUri.includes('track') || trackUri.split(':')[1] === 'local') {
     track.dataset.crateSkip = trackUri || 'non-track';
     if (hasCell) track.querySelector?.('.crate-info')?.remove();
+    // A recycled row may have been a track a moment ago. Left tagged, the episode or local file
+    // now in it would stay dimmed by the filter and keep being treated as that track.
+    delete track.dataset.crateUri;
+    delete track.dataset.crateVer;
+    delete track.dataset.crateQueued;
+    track.classList?.remove?.('crate-dimmed');
     return;
   }
   delete track.dataset.crateSkip;

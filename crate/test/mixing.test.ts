@@ -10,6 +10,7 @@ import {
   mixesWith,
   pitchPercent,
   suggestScore,
+  transitionWord,
 } from '../src/music/mixing.ts';
 
 test('mixable set is the wheel neighbourhood, in try order, with unified normalization', () => {
@@ -248,4 +249,30 @@ test('assessTransition classifies great, ok, clash, and unknown transitions', ()
     assessTransition({ camelot: null, tempo: 124 }, { camelot: '8A', tempo: 124 }).level,
     'unknown',
   );
+});
+
+test('the verdict and the filter share one definition of what mixes', () => {
+  // 10A → 8A is a −2 drop: the 10A filter dims it, so Next Up must not call it a good mix.
+  assert.equal(mixesWith('10A', '8A'), false);
+  const drop = assessTransition({ camelot: '10A', tempo: 124 }, { camelot: '8A', tempo: 124 });
+  assert.equal(drop.move, '−2 energy');
+  assert.equal(drop.level, 'ok');
+  assert.equal(transitionWord(drop), 'workable');
+
+  // The ranking score is untouched: −2 still ranks level with +2.
+  assert.equal(mixScore('10A', '8A'), 0.7);
+  assert.equal(mixScore('10A', '8A'), mixScore('10A', '12A'));
+
+  // Across the whole wheel, at matched tempo, "good mix" is exactly what the filter keeps.
+  const codes = [];
+  for (let n = 1; n <= 12; n += 1) codes.push(`${n}A`, `${n}B`);
+  for (const from of codes) {
+    for (const to of codes) {
+      const { level } = assessTransition(
+        { camelot: from, tempo: 124 },
+        { camelot: to, tempo: 124 },
+      );
+      assert.equal(level === 'great', mixesWith(from, to), `${from} → ${to}`);
+    }
+  }
 });

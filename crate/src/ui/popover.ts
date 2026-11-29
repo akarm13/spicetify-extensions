@@ -34,6 +34,7 @@ let closeTimer = null;
 let scrollRaf = 0;
 let compareController = null;
 let listenerController = null;
+let restoringFocus = false;
 
 function focusablesInPopover() {
   if (!popover || popover.hidden) return [];
@@ -372,7 +373,15 @@ function close({ restoreFocus = false }: any = {}) {
   activeChip = null;
   popover.hidden = true;
   if (restoreFocus && focusWasInside && prevChip?.isConnected) {
-    prevChip.focus();
+    // Handing focus back must not count as the chip being focused afresh: that reopened the
+    // popover, and the next Tab went straight back inside it, so a keyboard could never get past
+    // a chip. Focus events fire during `focus()`, so the flag only ever covers this one call.
+    restoringFocus = true;
+    try {
+      prevChip.focus();
+    } finally {
+      restoringFocus = false;
+    }
   }
 }
 
@@ -439,6 +448,7 @@ export function initKeyPopover() {
     'focusin',
     (event) => {
       if (!CONFIG.keyPopover) return;
+      if (restoringFocus) return;
       if (popover && event.target instanceof Node && popover.contains(event.target)) {
         keepOpen();
         return;
@@ -489,14 +499,15 @@ export function initKeyPopover() {
           return;
         }
 
-        // Shift+Tab from the first control returns to the anchored chip.
+        // Shift+Tab from the first control closes the popover and returns to the anchored chip.
         if (event.target === items[0] && event.shiftKey) {
           event.preventDefault();
-          activeChip.focus();
+          close({ restoreFocus: true });
           return;
         }
 
-        // Tab past the last control closes the popover cleanly and returns to the chip.
+        // Tab past the last control closes the popover and returns to the chip, which stays
+        // closed, so the next Tab leaves the chip for whatever follows it.
         if (event.target === items[items.length - 1] && !event.shiftKey) {
           event.preventDefault();
           close({ restoreFocus: true });

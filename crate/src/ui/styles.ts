@@ -778,6 +778,10 @@ export function featureCss() {
     transition: transform var(--crate-dur) var(--crate-ease),
       opacity var(--crate-dur) var(--crate-ease);
   }
+  /* The panel takes focus when it opens only as a starting point for Tab; it is not a control. */
+  .crate-drawer:focus {
+    outline: none;
+  }
   .crate-drawer--open {
     transform: translateX(0);
     opacity: 1;

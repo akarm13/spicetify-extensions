@@ -255,3 +255,47 @@ test('a cell fades in the first time its track appears, not every time the row i
   assert.ok(first.className.includes('crate-animate'));
   assert.ok(!again.className.includes('crate-animate'), 'a recycled row must not flash');
 });
+
+test('a row recycled into an episode or local file drops its track tag and its dimming', async (t) => {
+  const { clearFilter, setFilter } = await import('../src/tracklist/filter.ts');
+  globalThis.document = {
+    createElement: (tag) => createFakeElement(tag),
+    querySelectorAll: () => [],
+  };
+  t.after(() => {
+    clearFilter();
+    delete trackDb.recycled1;
+    config.resetConfig({ keepBridge: false });
+    resetColumnState();
+    delete globalThis.document;
+  });
+
+  config.CONFIG.playlist = true;
+  trackDb.recycled1 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 124 }; // 8A
+
+  const row = createFakeElement('div');
+  row.setAttribute('data-uri', 'spotify:track:recycled1');
+  row.closest = () => null;
+  row.querySelectorAll = () => [];
+
+  setFilter('2A'); // 8A does not mix with 2A, so the row dims.
+  addInfoToTrack(row, false);
+  assert.equal(row.dataset.crateUri, 'spotify:track:recycled1');
+  assert.equal(row.classList.contains('crate-dimmed'), true);
+
+  for (const uri of ['spotify:episode:ep1', 'spotify:local:artist:album:title:200']) {
+    row.dataset.crateUri = 'spotify:track:recycled1';
+    row.dataset.crateVer = 'stale';
+    row.dataset.crateQueued = 'recycled1';
+    row.classList.add('crate-dimmed');
+    row.setAttribute('data-uri', uri);
+
+    addInfoToTrack(row, false);
+    assert.ok(row.dataset.crateSkip, 'the row is marked as not a track');
+    assert.equal('crateUri' in row.dataset, false, `${uri} must not stay tagged as a track`);
+    assert.equal('crateVer' in row.dataset, false);
+    assert.equal('crateQueued' in row.dataset, false);
+    assert.equal(row.classList.contains('crate-dimmed'), false);
+    assert.equal(row.querySelector('.crate-info'), null);
+  }
+});

@@ -182,7 +182,17 @@ function createDomShim() {
       return this.dispatchEvent({ type: 'click' });
     }
 
-    focus() {}
+    focus() {
+      // As in a browser, a disabled control cannot take focus.
+      if (!this.disabled) doc.activeElement = this;
+    }
+
+    contains(other) {
+      for (let node = other; node; node = node.parentNode) {
+        if (node === this) return true;
+      }
+      return false;
+    }
 
     findAll(predicate, out = []) {
       if (predicate(this)) out.push(this);
@@ -197,6 +207,9 @@ function createDomShim() {
       }
       if (selector === '[data-crate-uri]') {
         return this.findAll((n) => Boolean(n.dataset?.crateUri));
+      }
+      if (selector === '[data-crate-focus]') {
+        return this.findAll((n) => Boolean(n.dataset?.crateFocus));
       }
       return this.findAll((n) => n.tagName === selector.toUpperCase());
     }
@@ -779,6 +792,67 @@ test('drawer.ts: mounts only while open, intercepts Escape without bubbling to f
   assert.equal(bubbleEscapeCalls, 0, 'Escape must not leak to bubble-phase filter listeners');
 });
 
+test('drawer.ts: takes focus on open, keeps it on the same control across a rebuild, and announces its status line', (t) => {
+  const { document } = installGlobals(t);
+  const button = (key, disabled = false) => {
+    const node = document.createElement('button');
+    node.dataset.crateFocus = key;
+    node.disabled = disabled;
+    return node;
+  };
+  const content = (...nodes) => {
+    const wrap = document.createElement('div');
+    wrap.append(...nodes);
+    return wrap;
+  };
+
+  const outside = document.createElement('button');
+  document.body.appendChild(outside);
+  outside.focus();
+
+  const handle = openDrawer({ title: 'Build a set', subtitle: 'Reading the list…' });
+  assert.equal(document.activeElement, handle.root, 'focus moves into the drawer on open');
+  assert.equal(handle.root.getAttribute('role'), 'dialog');
+  assert.equal(handle.root.getAttribute('aria-labelledby'), 'crate-drawer-title');
+  assert.equal(handle.root.tabIndex, -1);
+
+  const status = handle.root.querySelector('.crate-picker__hint');
+  assert.equal(status.getAttribute('aria-live'), 'polite');
+  handle.setSubtitle('Loading track details… 100 / 300');
+  assert.equal(status.textContent, 'Loading track details… 100 / 300');
+
+  // Focus sitting on the drawer itself is left alone by a rebuild.
+  handle.setBody(content(button('undo'), button('add:x')));
+  assert.equal(document.activeElement, handle.root);
+
+  // The same control in the rebuilt body gets focus back: a new node, the same key.
+  const before = handle.bodyEl.querySelectorAll('[data-crate-focus]')[1];
+  before.focus();
+  handle.setBody(content(button('undo'), button('add:x')));
+  const after = handle.bodyEl.querySelectorAll('[data-crate-focus]')[1];
+  assert.notEqual(after, before);
+  assert.equal(document.activeElement, after);
+
+  // The control is gone, or came back disabled: focus stays in the drawer, not on <body>.
+  handle.setBody(content(button('undo')));
+  assert.equal(document.activeElement, handle.root);
+  handle.bodyEl.querySelectorAll('[data-crate-focus]')[0].focus();
+  handle.setBody(content(button('undo', true)));
+  assert.equal(document.activeElement, handle.root);
+
+  // The footer is restored on its own; rebuilding the body does not move a footer focus.
+  handle.setFooter(content(button('save')));
+  const save = handle.footerEl.querySelectorAll('[data-crate-focus]')[0];
+  save.focus();
+  handle.setBody(content(button('undo')));
+  assert.equal(document.activeElement, save);
+  handle.setFooter(content(button('save')));
+  assert.equal(document.activeElement, handle.footerEl.querySelectorAll('[data-crate-focus]')[0]);
+
+  closeDrawer();
+  assert.equal(document.activeElement, outside, 'closing returns focus to where it was');
+});
+
 // --- 4. builder.ts tests ----------------------------------------------------
 
 test('builder.ts: session excludes visited tracks (no ping-pong), supports Undo, bias re-ranking, and pitch labels', () => {
@@ -927,6 +1001,120 @@ test('builder.ts: queue-vs-preview separation, abort-on-close, and crate-open-se
   assert.equal(registeredMenus[0].deregistered, true);
 });
 
+test('builder.ts: Undo takes the track Add queued back out of the queue, and focus survives each rebuild', async (t) => {
+  const queued = [];
+  const removed = [];
+  const notifications = [];
+  const Spicetify = {
+    showNotification: (msg, isError) => notifications.push({ msg, isError }),
+    removeFromQueue: async (items) => {
+      removed.push(items);
+    },
+    Platform: {
+      History: { location: { pathname: '/playlist/pl-undo' } },
+      PlayerAPI: {
+        addToQueue: async (items) => {
+          queued.push(items);
+        },
+      },
+      PlaylistAPI: {
+        getContents: async () => ({
+          totalLength: 3,
+          items: [
+            { track: { uri: 'spotify:track:u1', name: 'One', artists: [{ name: 'A' }] } },
+            { track: { uri: 'spotify:track:u2', name: 'Two', artists: [{ name: 'B' }] } },
+            { track: { uri: 'spotify:track:u3', name: 'Three', artists: [{ name: 'C' }] } },
+          ],
+        }),
+      },
+    },
+  };
+  const { document } = installGlobals(t, { Spicetify });
+  t.after(() => {
+    delete trackDb.u1;
+    delete trackDb.u2;
+    delete trackDb.u3;
+  });
+  trackDb.u1 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 124, energy: 50 };
+  trackDb.u2 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 125, energy: 55 };
+  trackDb.u3 = { v: 3, source: 'audio-features', key: 4, mode: 0, tempo: 126, energy: 60 };
+
+  const byKey = (key) =>
+    document.querySelectorAll('[data-crate-focus]').find((n) => n.dataset.crateFocus === key);
+  const drawerRoot = () => document.querySelector('.crate-drawer');
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  await openSetBuilder('spotify:track:u1');
+  assert.equal(document.activeElement, drawerRoot());
+  assert.equal(byKey('undo').disabled, true);
+
+  // An energy pill re-renders the drawer; focus lands on the same pill, not on <body>.
+  const pill = byKey('bias:build');
+  pill.focus();
+  pill.click();
+  assert.notEqual(byKey('bias:build'), pill);
+  assert.equal(document.activeElement, byKey('bias:build'));
+  assert.equal(byKey('bias:build').getAttribute('aria-pressed'), 'true');
+
+  // Add queues the track. Its Add button is gone afterwards, so focus falls back to the drawer.
+  const add = byKey('add:spotify:track:u2');
+  add.focus();
+  add.click();
+  await settle();
+  assert.deepEqual(queued, [[{ uri: 'spotify:track:u2' }]]);
+  assert.equal(document.activeElement, drawerRoot());
+
+  // Undo pops the trail AND removes exactly that track from Spotify's queue.
+  byKey('undo').focus();
+  byKey('undo').click();
+  await settle();
+  assert.deepEqual(removed, [[{ uri: 'spotify:track:u2' }]]);
+  assert.ok(byKey('add:spotify:track:u2'), 'the track is a suggestion again');
+  assert.equal(notifications.length, 0);
+
+  // Undo pressed before the add has finished still removes it, once the add lands.
+  let finishAdd;
+  Spicetify.Platform.PlayerAPI.addToQueue = (items) =>
+    new Promise((resolve) => {
+      finishAdd = () => {
+        queued.push(items);
+        resolve();
+      };
+    });
+  byKey('add:spotify:track:u3').click();
+  byKey('undo').click();
+  await settle();
+  assert.equal(removed.length, 1, 'nothing is removed before it has been queued');
+  finishAdd();
+  await settle();
+  assert.deepEqual(removed[1], [{ uri: 'spotify:track:u3' }]);
+
+  // A failed add queued nothing, so Undo has nothing to remove.
+  Spicetify.Platform.PlayerAPI.addToQueue = async () => {
+    throw new Error('offline');
+  };
+  byKey('add:spotify:track:u2').click();
+  await settle();
+  byKey('undo').click();
+  await settle();
+  assert.equal(removed.length, 2);
+  notifications.length = 0;
+
+  // An older client without removeFromQueue: Undo still works and says the track is still queued.
+  Spicetify.Platform.PlayerAPI.addToQueue = async (items) => {
+    queued.push(items);
+  };
+  delete Spicetify.removeFromQueue;
+  byKey('add:spotify:track:u2').click();
+  await settle();
+  byKey('undo').click();
+  await settle();
+  assert.equal(byKey('undo').disabled, true);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].isError, true);
+  assert.match(notifications[0].msg, /still queued/);
+});
+
 // --- 5. setlist.ts tests ----------------------------------------------------
 
 test('setlist.ts: multi-select resolves only selected tracks, 3-arc planner + outlier exclusion, non-destructive playlist save', async (t) => {
@@ -1019,6 +1207,18 @@ test('setlist.ts: multi-select resolves only selected tracks, 3-arc planner + ou
   assert.equal(isDrawerOpen(), true);
   assert.ok(document.querySelectorAll('.crate-drawer__seam').length === 3);
   assert.ok(document.querySelectorAll('.crate-drawer__seam--rough').length >= 1);
+
+  // An arc pill reorders and rebuilds the list; keyboard focus stays on that pill.
+  const arcPill = () =>
+    document
+      .querySelectorAll('[data-crate-focus]')
+      .find((n) => n.dataset.crateFocus === 'arc:warmup-peak');
+  const pressed = arcPill();
+  pressed.focus();
+  pressed.click();
+  assert.notEqual(arcPill(), pressed);
+  assert.equal(document.activeElement, arcPill());
+  assert.equal(arcPill().getAttribute('aria-pressed'), 'true');
   closeDrawer();
 
   // Non-destructive playlist save creates a NEW playlist and only adds to that new URI.

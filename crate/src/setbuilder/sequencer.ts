@@ -18,6 +18,7 @@ import {
 
 const ARC_POSITION_WEIGHT = 0.25;
 const MAX_OPT_PASSES = 12;
+const MAX_OPT_SPAN = 20;
 const EPS = 1e-12;
 
 function validBpm(bpm) {
@@ -192,7 +193,7 @@ function startIndex(pool, startUri, arc, intensityMap) {
 }
 
 /** Exact objective contribution of indices `[start..end]` and every edge touching them. */
-function rangeScore(order, start, end, bias, arc, intensityMap) {
+function rangeScore(order, start, end, edge, arc, intensityMap) {
   const n = order.length;
   const lo = Math.max(0, start);
   const hi = Math.min(n - 1, end);
@@ -201,7 +202,7 @@ function rangeScore(order, start, end, bias, arc, intensityMap) {
   const edgeStart = Math.max(1, lo);
   const edgeEnd = Math.min(n - 1, hi + 1);
   for (let i = edgeStart; i <= edgeEnd; i += 1) {
-    total += edgeScore(order[i - 1], order[i], bias);
+    total += edge(order[i - 1], order[i]);
   }
   if (intensityMap) {
     for (let i = lo; i <= hi; i += 1) {
@@ -238,16 +239,34 @@ function optimize(order, { arc = 'smooth', lockStart = true }: any = {}) {
   const bias = biasForArc(arc);
   const intensityMap = arc === 'smooth' ? null : buildIntensityMap(order);
   const minIdx = lockStart ? 1 : 0;
-  const maxSpan = n > 120 ? 20 : n;
+  // How far a reversal or a relocation may reach. Always capped: an uncapped search is cubic in
+  // the list length and froze the client for over a second at 120 tracks, for an order no better
+  // than the capped one. Lists up to the cap are still searched in full.
+  const maxSpan = MAX_OPT_SPAN;
+
+  // The search asks for the same pair's score many times over, and each one is a full key, tempo
+  // and energy comparison, so every pair is scored once and remembered for this run.
+  const ids = new Map();
+  order.forEach((track, index) => ids.set(track, index));
+  const scored = new Map();
+  const edge = (from, to) => {
+    const pair = ids.get(from) * n + ids.get(to);
+    let score = scored.get(pair);
+    if (score === undefined) {
+      score = edgeScore(from, to, bias);
+      scored.set(pair, score);
+    }
+    return score;
+  };
 
   for (let pass = 0; pass < MAX_OPT_PASSES; pass += 1) {
     let improved = false;
 
     // 1. Exact 3-edge adjacent swaps (includes the right boundary `(i+1, i+2)`).
     for (let i = minIdx; i < n - 1; i += 1) {
-      const before = rangeScore(order, i, i + 1, bias, arc, intensityMap);
+      const before = rangeScore(order, i, i + 1, edge, arc, intensityMap);
       [order[i], order[i + 1]] = [order[i + 1], order[i]];
-      const after = rangeScore(order, i, i + 1, bias, arc, intensityMap);
+      const after = rangeScore(order, i, i + 1, edge, arc, intensityMap);
       if (after > before + EPS) {
         improved = true;
       } else {
@@ -259,9 +278,9 @@ function optimize(order, { arc = 'smooth', lockStart = true }: any = {}) {
     for (let i = minIdx; i < n - 1; i += 1) {
       const jLimit = Math.min(n - 1, i + maxSpan);
       for (let j = i + 2; j <= jLimit; j += 1) {
-        const before = rangeScore(order, i, j, bias, arc, intensityMap);
+        const before = rangeScore(order, i, j, edge, arc, intensityMap);
         reverseSegment(order, i, j);
-        const after = rangeScore(order, i, j, bias, arc, intensityMap);
+        const after = rangeScore(order, i, j, edge, arc, intensityMap);
         if (after > before + EPS) {
           improved = true;
         } else {
@@ -279,9 +298,9 @@ function optimize(order, { arc = 'smooth', lockStart = true }: any = {}) {
       let bestGain = EPS;
 
       const removeEdgeDelta =
-        (i > 0 && i + 1 < n ? edgeScore(order[i - 1], order[i + 1], bias) : 0) -
-        (i > 0 ? edgeScore(order[i - 1], item, bias) : 0) -
-        (i + 1 < n ? edgeScore(item, order[i + 1], bias) : 0);
+        (i > 0 && i + 1 < n ? edge(order[i - 1], order[i + 1]) : 0) -
+        (i > 0 ? edge(order[i - 1], item) : 0) -
+        (i + 1 < n ? edge(item, order[i + 1]) : 0);
 
       const jLo = Math.max(minIdx, i - maxSpan);
       const jHi = Math.min(n - 1, i + maxSpan);
@@ -290,9 +309,9 @@ function optimize(order, { arc = 'smooth', lockStart = true }: any = {}) {
         const left = j < i ? (j > 0 ? order[j - 1] : null) : order[j];
         const right = j < i ? order[j] : j + 1 < n ? order[j + 1] : null;
         const insertEdgeDelta =
-          (left ? edgeScore(left, item, bias) : 0) +
-          (right ? edgeScore(item, right, bias) : 0) -
-          (left && right ? edgeScore(left, right, bias) : 0);
+          (left ? edge(left, item) : 0) +
+          (right ? edge(item, right) : 0) -
+          (left && right ? edge(left, right) : 0);
 
         let posDelta = 0;
         if (intensityMap) {

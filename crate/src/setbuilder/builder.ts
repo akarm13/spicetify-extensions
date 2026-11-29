@@ -13,6 +13,7 @@ import {
   buildTrackMetaMap,
   hydrateCandidate,
   queueTracks,
+  unqueueTracks,
   buildExportButtons,
   previewButton,
   readDomTrackDetails,
@@ -164,6 +165,7 @@ function suggestionRow(candidate) {
 
   const add = el('button', 'crate-btn crate-btn--ghost crate-btn--icon crate-suggest__add');
   add.type = 'button';
+  add.dataset.crateFocus = `add:${candidate.uri}`;
   add.innerHTML = ICON_ADD;
   add.title = 'Add to set';
   add.setAttribute('aria-label', `Add ${candidate.title} to the set`);
@@ -191,9 +193,9 @@ export async function openSetBuilder(anchorUri) {
       onProgress: ({ done, total }: any) => {
         if (drawer.signal.aborted) return;
         if (total > 0) {
-          drawer.setBody(
-            el('p', 'crate-drawer__empty', `Loading track details… ${done} / ${total}`),
-          );
+          // The count goes in the subtitle, the drawer's live status line, so it is announced.
+          drawer.setSubtitle(`Loading track details… ${done} / ${total}`);
+          drawer.setBody(el('p', 'crate-drawer__empty', 'Loading track details…'));
         }
       },
     });
@@ -235,10 +237,27 @@ export async function openSetBuilder(anchorUri) {
   let downloadStatus = '';
   let activeDlBtn = null;
 
+  // What this session's Add put in Spotify's queue, so Undo can take exactly that back out and
+  // nothing the user queued themselves. Kept as the pending request: Undo can be pressed before the
+  // add has finished.
+  const queuedByAdd = new Map();
+
   addSuggestion = async (candidate) => {
     if (!session.pick(candidate)) return;
     render();
-    await queueTracks([candidate.uri]);
+    const queued = queueTracks([candidate.uri]);
+    queuedByAdd.set(candidate.uri, queued);
+    await queued;
+  };
+
+  const undoLast = async () => {
+    const removed = session.undo();
+    if (!removed) return;
+    render();
+    const queued = queuedByAdd.get(removed.uri);
+    queuedByAdd.delete(removed.uri);
+    // Undo used to leave the track queued, so it still played after being taken out of the set.
+    if (queued && (await queued)) await unqueueTracks([removed.uri]);
   };
 
   const render = () => {
@@ -272,10 +291,9 @@ export async function openSetBuilder(anchorUri) {
     );
     const undoBtn = el('button', 'crate-btn crate-btn--ghost crate-btn--small', 'Undo');
     undoBtn.type = 'button';
+    undoBtn.dataset.crateFocus = 'undo';
     undoBtn.disabled = !session.canUndo();
-    undoBtn.addEventListener('click', () => {
-      if (session.undo()) render();
-    });
+    undoBtn.addEventListener('click', undoLast);
     trailHead.appendChild(undoBtn);
     trailSection.appendChild(trailHead);
 
@@ -308,6 +326,7 @@ export async function openSetBuilder(anchorUri) {
         option.label,
       );
       pill.type = 'button';
+      pill.dataset.crateFocus = `bias:${option.id}`;
       pill.setAttribute('aria-pressed', String(option.id === bias));
       pill.addEventListener('click', () => {
         session.setBias(option.id);
@@ -341,6 +360,7 @@ export async function openSetBuilder(anchorUri) {
 
     const saveBtn = el('button', 'crate-btn crate-btn--primary', 'Save as new playlist');
     saveBtn.type = 'button';
+    saveBtn.dataset.crateFocus = 'save';
     saveBtn.addEventListener('click', async () => {
       saveBtn.disabled = true;
       await saveAsNewPlaylist(
@@ -358,6 +378,7 @@ export async function openSetBuilder(anchorUri) {
         downloading ? `Downloading ${downloadStatus}` : 'Download set',
       );
       dlBtn.type = 'button';
+      dlBtn.dataset.crateFocus = 'download';
       dlBtn.disabled = downloading;
       activeDlBtn = dlBtn;
       dlBtn.addEventListener('click', async () => {

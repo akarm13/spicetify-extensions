@@ -6,6 +6,11 @@ import { el } from '../utils/dom.ts';
  * Mounted on `document.body` only while open (zero permanent sidebar chrome), styled purely via
  * the shared `.crate-drawer*` classes in `ui/styles.ts`, and responsible for Escape interception
  * (without clearing the tracklist key filter) plus AbortController cleanup on close.
+ *
+ * Keyboard: focus moves into the drawer when it opens and returns to where it was on close. The
+ * body and footer are rebuilt on every change, so a control that should keep focus across a
+ * rebuild carries a `data-crate-focus` key; focus goes to the control with the same key in the new
+ * content, or to the drawer itself when that control is gone, never out to the page behind.
  */
 
 let active = null;
@@ -24,6 +29,35 @@ function appendContent(container, content) {
     return;
   }
   container.appendChild(content);
+}
+
+function focusOf(node) {
+  try {
+    node?.focus?.();
+  } catch {
+    // Ignore focus errors.
+  }
+}
+
+/** The focus key of the focused control inside `container`; '' if unkeyed, null if focus is elsewhere. */
+function focusKeyWithin(container) {
+  const focused = typeof document !== 'undefined' ? (document.activeElement as any) : null;
+  if (!focused || focused === container || !container.contains?.(focused)) return null;
+  return focused.dataset?.crateFocus || '';
+}
+
+function restoreFocusWithin(root, container, key) {
+  if (key === null) return;
+  let target = null;
+  if (key) {
+    for (const node of container.querySelectorAll?.('[data-crate-focus]') ?? []) {
+      if (node.dataset?.crateFocus === key && !node.disabled) {
+        target = node;
+        break;
+      }
+    }
+  }
+  focusOf(target ?? root);
 }
 
 export function isDrawerOpen() {
@@ -90,7 +124,12 @@ export function openDrawer({
   root.setAttribute('aria-labelledby', titleNode.id);
   titleWrap.appendChild(titleNode);
 
+  // The subtitle carries loading progress and the track / left-out / clash summary, so it is the
+  // drawer's status line for screen readers too.
   const subtitleNode = el('div', 'crate-picker__hint', subtitle);
+  subtitleNode.setAttribute('role', 'status');
+  subtitleNode.setAttribute('aria-live', 'polite');
+  subtitleNode.setAttribute('aria-atomic', 'true');
   subtitleNode.hidden = !subtitle;
   titleWrap.appendChild(subtitleNode);
 
@@ -114,6 +153,9 @@ export function openDrawer({
   // Trigger layout when available so CSS slide-in transitions run smoothly on mount.
   void root.offsetWidth;
   root.classList.add('crate-drawer--open');
+
+  // Into the drawer, so Tab starts from its first control and not from the page behind it.
+  focusOf(root);
 
   const onKeyDown = (event) => {
     if (event.key !== 'Escape') return;
@@ -145,11 +187,15 @@ export function openDrawer({
       subtitleNode.hidden = !nextSubtitle;
     },
     setBody(nextBody) {
+      const key = focusKeyWithin(bodyNode);
       appendContent(bodyNode, nextBody);
+      restoreFocusWithin(root, bodyNode, key);
     },
     setFooter(nextFooter) {
+      const key = focusKeyWithin(footNode);
       appendContent(footNode, nextFooter);
       footNode.hidden = nextFooter == null;
+      restoreFocusWithin(root, footNode, key);
     },
     close: closeDrawer,
   };
