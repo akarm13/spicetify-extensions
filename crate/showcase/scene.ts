@@ -11,7 +11,7 @@ import { setFilter } from '../src/tracklist/filter.ts';
 import { openSetBuilder } from '../src/setbuilder/builder.ts';
 import { mountNowPlaying, updateNowPlayingWidget } from '../src/player/nowPlaying.ts';
 import { createChip } from '../src/ui/chip.ts';
-import { trackDb } from '../src/data/trackCache.ts';
+import { CACHE_SCHEMA_VERSION, trackDb } from '../src/data/trackCache.ts';
 import { camelotFromKey, keyName } from '../src/music/theory.ts';
 import { MARK_SVG } from '../src/ui/icon.ts';
 import { openSettings } from '../src/ui/settings.ts';
@@ -28,8 +28,8 @@ const art = ([a, b]: [string, string]) => `linear-gradient(135deg, ${a}, ${b})`;
 function seedCache() {
   for (const track of TRACKS) {
     trackDb[track.id] = {
-      v: 3,
-      source: 'audio-features',
+      v: CACHE_SCHEMA_VERSION,
+      source: 'audio-attributes-v2',
       key: track.key,
       mode: track.mode,
       tempo: track.tempo,

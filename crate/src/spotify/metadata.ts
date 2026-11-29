@@ -201,8 +201,8 @@ export async function getTrackFeatures(ids, { signal }: any = {}) {
 }
 
 /**
- * Schema v3 completeness: once a track has been resolved under v3 (from either `audio-features`
- * or `audio-attributes-v2`), it does not need to be re-fetched on every render.
+ * Schema completeness: once a track has been resolved under the current schema (from either
+ * `audio-features` or `audio-attributes-v2`), it does not need to be re-fetched on every render.
  */
 export function isInfoComplete(info) {
   if (!info || isNegativeMiss(info)) return false;
@@ -259,16 +259,18 @@ function mergeTrackRecord(id, existing, feature, attr, meta, now) {
     if (prev.tempoSource) merged.tempoSource = prev.tempoSource;
   }
 
-  // Fill missing key or tempo from AUDIO_ATTRIBUTES_V2.
+  // AUDIO_ATTRIBUTES_V2 is Spotify's current analysis, the key and BPM its own Mix view shows, so it
+  // wins wherever it has a value. audio-features (the Echo Nest-era endpoint) disagreed with it on
+  // most tracks, and fills in only what it lacks, along with energy and the other descriptors.
   let usedAttributes = false;
   if (attr) {
-    if (!hasValidKey(merged) && hasValidKey(attr)) {
+    if (hasValidKey(attr)) {
       merged.key = attr.key;
       merged.mode = attr.mode;
       merged.keySource = 'attributes';
       usedAttributes = true;
     }
-    if (!hasValidTempo(merged) && hasValidTempo(attr)) {
+    if (hasValidTempo(attr)) {
       merged.tempo = Math.round(attr.tempo);
       merged.tempoSource = 'attributes';
       usedAttributes = true;
@@ -288,10 +290,10 @@ function mergeTrackRecord(id, existing, feature, attr, meta, now) {
 
   // Assign final source provenance.
   const hasAnalysis = hasValidKey(merged) || hasValidTempo(merged);
-  if (feature && hasAnalysis) {
-    merged.source = 'audio-features';
-  } else if (usedAttributes || (prev?.source === 'audio-attributes-v2' && hasAnalysis)) {
+  if (usedAttributes || (!feature && prev?.source === 'audio-attributes-v2' && hasAnalysis)) {
     merged.source = 'audio-attributes-v2';
+  } else if (feature && hasAnalysis) {
+    merged.source = 'audio-features';
   } else if (prev?.source === 'audio-features' && hasAnalysis) {
     merged.source = 'audio-features';
   } else if (hasAnalysis) {
@@ -308,9 +310,12 @@ function mergeTrackRecord(id, existing, feature, attr, meta, now) {
 async function fetchNetworkBatch(idsToFetch, { signal }: any = {}) {
   if (!idsToFetch.length || signal?.aborted) return;
 
-  const [featuresOutcome, metadataOutcome] = await Promise.allSettled([
+  // All three at once: Spotify's mixing data for key and tempo, audio-features for the descriptors
+  // (energy, danceability...) and as a fallback, kind-10 metadata for ISRC, year and popularity.
+  const [featuresOutcome, metadataOutcome, attributesOutcome] = await Promise.allSettled([
     getFeatures(idsToFetch, { signal }),
     getTrackFeatures(idsToFetch, { signal }),
+    getAudioAttributes(idsToFetch, { signal }),
   ]);
 
   if (signal?.aborted) return;
@@ -329,19 +334,9 @@ async function fetchNetworkBatch(idsToFetch, { signal }: any = {}) {
     }
   }
 
-  // Ask AUDIO_ATTRIBUTES_V2 for any track still lacking either a valid key or valid tempo.
-  const needsAttributes = idsToFetch.filter((id) => {
-    const feat = featuresById.get(id);
-    const prev = trackDb[id];
-    const keyKnown = hasValidKey(feat) || hasValidKey(prev);
-    const tempoKnown = hasValidTempo(feat) || hasValidTempo(prev);
-    return !keyKnown || !tempoKnown;
-  });
-
   const attrById = new Map();
-  if (needsAttributes.length > 0 && !signal?.aborted) {
-    const attributes = await getAudioAttributes(needsAttributes, { signal });
-    for (const entry of attributes) {
+  if (attributesOutcome.status === 'fulfilled' && Array.isArray(attributesOutcome.value)) {
+    for (const entry of attributesOutcome.value) {
       if (entry?.id) attrById.set(entry.id, entry);
     }
   }

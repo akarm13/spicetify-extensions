@@ -4,7 +4,8 @@
  * `dj-info-tracks` LocalStorage.
  */
 
-export const CACHE_SCHEMA_VERSION = 3;
+// 4: key and tempo now come from AUDIO_ATTRIBUTES_V2 first, so v3 records re-resolve once.
+export const CACHE_SCHEMA_VERSION = 4;
 export const NEGATIVE_TTL_MS = 24 * 60 * 60 * 1000;
 export const MAX_MEMORY_ENTRIES = 5000;
 export const DB_NAME = 'crate-tracks';

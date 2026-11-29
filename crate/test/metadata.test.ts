@@ -8,7 +8,13 @@ import {
   isAudioFeaturesCircuitOpen,
   resetMetadataState,
 } from '../src/spotify/metadata.ts';
-import { clearAllCache, hasActiveNegativeMiss, idb, trackDb } from '../src/data/trackCache.ts';
+import {
+  CACHE_SCHEMA_VERSION,
+  clearAllCache,
+  hasActiveNegativeMiss,
+  idb,
+  trackDb,
+} from '../src/data/trackCache.ts';
 import {
   toUint8Array,
   writeDoubleField,
@@ -204,7 +210,7 @@ test('circuit breaker trips on 403, stops 101x storm, and preserves kind-10 meta
   assert.equal(afCalls.length, 1);
 
   assert.equal(r1.source, 'audio-attributes-v2');
-  assert.equal(r1.v, 3);
+  assert.equal(r1.v, CACHE_SCHEMA_VERSION);
   assert.equal(r1.key, 9);
   assert.equal(r1.mode, 0);
   assert.equal(r1.tempo, 126);
@@ -277,7 +283,7 @@ test('never overwrites a known valid key/tempo with -1/null on refetch', async (
   assert.equal(updated.mode, 1);
   assert.equal(updated.tempo, 124);
   assert.equal(updated.energy, 70);
-  assert.equal(updated.v, 3);
+  assert.equal(updated.v, CACHE_SCHEMA_VERSION);
 });
 
 test('coalesces concurrent in-flight requests for the same track ID', async (t) => {
@@ -340,4 +346,37 @@ test('getTrackSourceComparison compares cached features with on-demand AUDIO_ATT
   assert.equal(comparison.keyMatches, true);
   assert.equal(comparison.tempoDiff, 0);
   assert.equal(comparison.attributes.tempo, 128);
+});
+
+test("Spotify's mixing data wins over audio-features for key and tempo", async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+
+  // audio-features says G major / 124; Spotify's Mix view data says F♯ major (2B) / 128.
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/audio-features')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          audio_features: [{ id: 'mix1', key: 7, mode: 1, tempo: 124.2, energy: 0.81 }],
+        }),
+      };
+    }
+    const body = new Uint8Array(init?.body ?? []);
+    const asksForAttributes = body.includes(222) || String(init?.body ?? '').includes('222');
+    const response = asksForAttributes
+      ? makeKind222Response([{ id: 'mix1', bpm: 128.0, keyName: 'F#', mode: 1, camelot: '2B' }])
+      : new Uint8Array(0);
+    return { ok: true, status: 200, arrayBuffer: async () => response.buffer };
+  };
+
+  const [info] = await getTrackInfoBatch(['mix1']);
+  assert.equal(info.source, 'audio-attributes-v2');
+  assert.equal(info.keySource, 'attributes');
+  assert.equal(info.key, 6, 'F♯');
+  assert.equal(info.mode, 1);
+  assert.equal(info.tempo, 128);
+  assert.equal(info.energy, 81, 'descriptors still come from audio-features');
 });
