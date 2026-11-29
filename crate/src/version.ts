@@ -1,2 +1,2 @@
 /** Diaton's version. test/version.test.ts keeps it equal to package.json, which the release tag must match. */
-export const VERSION = '1.0.2';
+export const VERSION = '1.0.3';
