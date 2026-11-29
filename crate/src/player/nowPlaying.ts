@@ -4,7 +4,8 @@ import { camelotFromKey, keyName, tempoReadings } from '../music/theory.ts';
 import { formatBpm, formatKeyLabel, formatMetaStats } from '../music/format.ts';
 import { assessTransition, transitionWord } from '../music/mixing.ts';
 import { el } from '../utils/dom.ts';
-import { compactKeyLabel, createChip } from '../ui/chip.ts';
+import { compactKeyLabel, createChip, keyChip } from '../ui/chip.ts';
+import { ICON_FIT_CLASH, ICON_FIT_GOOD, ICON_FIT_OK, ICON_UP_NEXT } from '../ui/icons.ts';
 import { getFilterState, syncNowPlayingFilter } from '../tracklist/filter.ts';
 
 /**
@@ -16,6 +17,12 @@ import { getFilterState, syncNowPlayingFilter } from '../tracklist/filter.ts';
 
 /** Next Up says how the next track fits in words; the set planner's seams use the same ones. */
 export const nextUpWord = transitionWord;
+
+const FIT_ICON = {
+  great: ICON_FIT_GOOD,
+  ok: ICON_FIT_OK,
+  clash: ICON_FIT_CLASH,
+};
 
 // Real DOM `textContent` concatenates adjacent spans with no space (e.g. `<span>135 BPM</span><span>7A</span>`
 // becomes `"135 BPM7A"` or `"7A135 BPM"`), so avoid `\b` around the digits and `BPM`.
@@ -33,6 +40,8 @@ let widgetHost = null;
 let capsuleHost = null;
 let wrapObserver = null;
 let renderSeq = 0;
+// The last track whose key badge faded in: redraws for the same track stay still.
+let animatedUri = '';
 let listenerCleanup = null;
 
 function isProtectedNode(node, info, capsule) {
@@ -295,7 +304,25 @@ export function mountNowPlaying(widget) {
   return true;
 }
 
+/**
+ * Spotify fires queue updates and remounts the player bar far more often than the song changes,
+ * and each redraw used to rebuild the badge (replaying its fade-in) and blank Next Up while it
+ * waited for data: the key visibly flashed. Now each part redraws only when what it shows changes,
+ * and the fade-in plays once per track.
+ */
 function renderKey(info, trackUri) {
+  const sig = [
+    trackUri,
+    info.key,
+    info.mode,
+    info.tempo,
+    CONFIG.key,
+    CONFIG.camelot,
+    CONFIG.chipStyle,
+    getFilterState().matchNowPlaying,
+  ].join('|');
+  if (keyHost.dataset.sig === sig && keyHost.firstChild) return;
+  keyHost.dataset.sig = sig;
   keyHost.textContent = '';
   if (!CONFIG.key && !CONFIG.camelot) return;
 
@@ -318,7 +345,10 @@ function renderKey(info, trackUri) {
       ? `${keyName(info.key, info.mode)} (${camelot}) — click to match Now Playing`
       : undefined,
   });
-  chip.classList.add('crate-animate');
+  if (trackUri !== animatedUri) {
+    chip.classList.add('crate-animate');
+    animatedUri = trackUri;
+  }
   keyHost.appendChild(chip);
 }
 
@@ -330,13 +360,15 @@ function renderMeta(info) {
     if (bpmText) parts.push(bpmText);
   }
   parts.push(...formatMetaStats(info, CONFIG));
-  metaHost.textContent = parts.join(' · ');
+  const text = parts.join(' · ');
+  if (metaHost.textContent !== text) metaHost.textContent = text;
 }
 
 function clearNextUp() {
   if (!nextUpHost) return;
   nextUpHost.textContent = '';
   nextUpHost.className = 'crate-nextup';
+  delete nextUpHost.dataset.sig;
   nextUpHost.removeAttribute('title');
   nextUpHost.removeAttribute('aria-label');
 }
@@ -349,16 +381,19 @@ function getNextQueueTrackUri() {
 }
 
 async function renderNextUp(currentInfo, seq, expectedTrackUri) {
-  clearNextUp();
   if (!nextUpHost || !currentInfo) return;
   // Like the key chip beside it, Next Up is a key readout: hidden when both are switched off.
-  if (!CONFIG.key && !CONFIG.camelot) return;
+  if (!CONFIG.key && !CONFIG.camelot) {
+    clearNextUp();
+    return;
+  }
 
   const nextUri = getNextQueueTrackUri();
-  if (!nextUri) return;
-
-  const nextId = nextUri.split(':')[2];
-  if (!nextId) return;
+  const nextId = nextUri ? nextUri.split(':')[2] : null;
+  if (!nextId) {
+    clearNextUp();
+    return;
+  }
 
   const nextInfo = await getTrackInfo(nextId);
   if (seq !== renderSeq) return;
@@ -366,10 +401,11 @@ async function renderNextUp(currentInfo, seq, expectedTrackUri) {
   if (!nextUpHost || !nextUpHost.isConnected || !nextInfo) return;
 
   const nextCamelot = camelotFromKey(nextInfo.key, nextInfo.mode);
-  if (!nextCamelot) return;
-
-  const assessment = assessTransition(currentInfo, nextInfo);
-  if (!assessment || assessment.level === 'unknown') return;
+  const assessment = nextCamelot ? assessTransition(currentInfo, nextInfo) : null;
+  if (!assessment || assessment.level === 'unknown') {
+    clearNextUp();
+    return;
+  }
 
   const word = nextUpWord(assessment);
   const nextKey = compactKeyLabel(nextCamelot);
@@ -380,11 +416,23 @@ async function renderNextUp(currentInfo, seq, expectedTrackUri) {
   if (assessment.summary) labelParts.push(assessment.summary);
   const fullLabel = labelParts.join(' · ');
 
+  // Same next track, same verdict, same settings: leave it exactly as it is.
+  const sig = [nextUri, nextCamelot, assessment.level, word, fullLabel, CONFIG.chipStyle].join('|');
+  if (nextUpHost.dataset.sig === sig) return;
+  nextUpHost.dataset.sig = sig;
+
+  // Calm by design: the icon carries the colour (green, grey, amber), the words stay muted, so a
+  // clash reads as a heads-up about the next track rather than an error in this one.
   nextUpHost.className = `crate-nextup crate-nextup--${assessment.level}`;
   nextUpHost.textContent = '';
+  const upNext = el('span', 'crate-nextup__icon crate-nextup__icon--next');
+  upNext.innerHTML = ICON_UP_NEXT;
+  const fit = el('span', 'crate-nextup__icon crate-nextup__icon--fit');
+  fit.innerHTML = FIT_ICON[assessment.level] || ICON_FIT_OK;
   nextUpHost.append(
-    el('span', 'crate-nextup__label', 'Next'),
-    el('span', 'crate-nextup__code', nextKey),
+    upNext,
+    keyChip(nextCamelot, { small: true }),
+    fit,
     el('span', 'crate-nextup__word', word),
   );
   nextUpHost.title = fullLabel;
@@ -392,7 +440,10 @@ async function renderNextUp(currentInfo, seq, expectedTrackUri) {
 }
 
 function clear() {
-  if (keyHost) keyHost.textContent = '';
+  if (keyHost) {
+    keyHost.textContent = '';
+    delete keyHost.dataset.sig;
+  }
   if (metaHost) metaHost.textContent = '';
   clearNextUp();
 }

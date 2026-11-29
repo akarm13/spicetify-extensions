@@ -6,6 +6,7 @@ import { assessTransition, describeMove, pitchPercent, suggestScore } from '../m
 import { tempoFactorTag } from '../music/theory.ts';
 import { loadContextTracks } from '../spotify/contextTracks.ts';
 import { keyChip } from '../ui/chip.ts';
+import { ICON_ADD, ICON_FIT_CLASH, ICON_FIT_GOOD, ICON_FIT_OK } from '../ui/icons.ts';
 import { el } from '../utils/dom.ts';
 import { openDrawer } from './drawer.ts';
 import {
@@ -39,9 +40,10 @@ export function formatPitchDelta(fromTempo, toTempo) {
   const pct = pitchPercent(fromTempo, toTempo);
   if (pct == null) return '';
   const rounded = Math.round(pct * 10) / 10 || 0;
-  const sign = rounded > 0 ? '+' : '';
+  // A true minus sign, as in the moves ("−1"), not a hyphen.
+  const sign = rounded > 0 ? '+' : rounded < 0 ? '−' : '';
   const assessment = assessTransition({ tempo: fromTempo }, { tempo: toTempo });
-  return `${sign}${rounded}%${tempoFactorTag(assessment.tempoFactor)}`;
+  return `${sign}${Math.abs(rounded)}%${tempoFactorTag(assessment.tempoFactor)}`;
 }
 
 /**
@@ -98,6 +100,7 @@ export function createBuilderSession(
           ...candidate,
           score: suggestScore(current, candidate, { bias }),
           move: describeMove(current.camelot, candidate.camelot),
+          level: assessTransition(current, candidate).level,
           pitch: formatPitchDelta(current.tempo, candidate.tempo),
         }))
         .sort((a, b) => b.score - a.score)
@@ -114,6 +117,62 @@ function notify(message, isError: any = false) {
   if (typeof Spicetify !== 'undefined' && Spicetify?.showNotification) {
     Spicetify.showNotification(message, isError);
   }
+}
+
+/** Title over artist, both truncating cleanly. */
+function trackText(title, artist, second?: Node) {
+  const text = el('span', 'crate-track');
+  text.appendChild(el('span', 'crate-track__title', title));
+  const line = el('span', 'crate-track__sub');
+  if (second) line.appendChild(second);
+  if (artist) line.appendChild(el('span', 'crate-track__artist', artist));
+  text.appendChild(line);
+  return text;
+}
+
+const FIT_ICON = { great: ICON_FIT_GOOD, ok: ICON_FIT_OK, clash: ICON_FIT_CLASH };
+
+let addSuggestion = null;
+
+/**
+ * One suggestion: key badge; title, then the fit icon, the move and the artist; BPM and pitch in
+ * an aligned column; preview and a quiet add button. The move comes before the artist so it is
+ * never the part that truncates.
+ */
+function suggestionRow(candidate) {
+  const row = el('div', 'crate-drawer__row crate-suggest');
+
+  const fit = el('span', `crate-suggest__fit crate-suggest__fit--${candidate.level}`);
+  fit.innerHTML = FIT_ICON[candidate.level] || ICON_FIT_OK;
+  // "(half-time)" / "(double-time)" belongs with the move, not squeezed into the stats column.
+  const pitch = String(candidate.pitch || '');
+  const factor = /\((half|double)-time\)$/.exec(pitch);
+  const move = el('span', 'crate-suggest__move');
+  move.append(
+    fit,
+    el('span', '', factor ? `${candidate.move} · ${factor[1]}-time` : candidate.move),
+  );
+
+  const main = el('div', 'crate-picker__title');
+  main.append(keyChip(candidate.camelot), trackText(candidate.title, candidate.artist, move));
+
+  const stats = el('div', 'crate-suggest__stats');
+  stats.append(
+    el('span', 'crate-suggest__bpm', formatBpm(candidate.tempo)),
+    el('span', 'crate-suggest__pitch', factor ? pitch.slice(0, factor.index).trim() : pitch),
+  );
+
+  const add = el('button', 'crate-btn crate-btn--ghost crate-btn--icon crate-suggest__add');
+  add.type = 'button';
+  add.innerHTML = ICON_ADD;
+  add.title = 'Add to set';
+  add.setAttribute('aria-label', `Add ${candidate.title} to the set`);
+  add.addEventListener('click', () => addSuggestion?.(candidate));
+
+  const actions = el('div', 'crate-drawer__actions');
+  actions.append(previewButton(candidate.uri), add);
+  row.append(main, stats, actions);
+  return row;
 }
 
 export async function openSetBuilder(anchorUri) {
@@ -176,6 +235,12 @@ export async function openSetBuilder(anchorUri) {
   let downloadStatus = '';
   let activeDlBtn = null;
 
+  addSuggestion = async (candidate) => {
+    if (!session.pick(candidate)) return;
+    render();
+    await queueTracks([candidate.uri]);
+  };
+
   const render = () => {
     activeDlBtn = null;
     const current = session.currentAnchor();
@@ -195,18 +260,17 @@ export async function openSetBuilder(anchorUri) {
 
     const bodyFrag = el('div');
 
-    // 1. Session picked trail + Undo.
+    // 1. The set so far, with Undo.
     const trailSection = el('div', 'crate-drawer__section');
-    const trailHead = el('div', 'crate-drawer__actions');
+    const trailHead = el('div', 'crate-drawer__bar');
     trailHead.appendChild(
       el(
         'span',
-        'crate-picker__meta',
-        `Set trail (${trail.length} track${trail.length === 1 ? '' : 's'})`,
+        'crate-drawer__label',
+        `Your set · ${trail.length} track${trail.length === 1 ? '' : 's'}`,
       ),
     );
-
-    const undoBtn = el('button', 'crate-btn crate-btn--ghost', 'Undo');
+    const undoBtn = el('button', 'crate-btn crate-btn--ghost crate-btn--small', 'Undo');
     undoBtn.type = 'button';
     undoBtn.disabled = !session.canUndo();
     undoBtn.addEventListener('click', () => {
@@ -223,19 +287,20 @@ export async function openSetBuilder(anchorUri) {
       titleWrap.append(
         el('span', 'crate-picker__index', String(idx + 1)),
         keyChip(track.camelot),
-        el('span', null, track.artist ? `${track.title} — ${track.artist}` : track.title),
+        trackText(track.title, track.artist),
       );
-      const previewBtn = previewButton(track.uri);
-
-      item.append(titleWrap, previewBtn);
+      item.append(titleWrap, previewButton(track.uri));
       trailList.appendChild(item);
     });
     trailSection.appendChild(trailList);
     bodyFrag.appendChild(trailSection);
 
-    // 2. Energy bias selector.
+    // 2. Which way the energy should go next.
     const biasSection = el('div', 'crate-drawer__section');
+    biasSection.appendChild(el('span', 'crate-drawer__label', 'Energy'));
     const pills = el('div', 'crate-drawer__pills');
+    pills.setAttribute('role', 'group');
+    pills.setAttribute('aria-label', 'Energy direction');
     for (const option of BIAS_OPTIONS) {
       const pill = el(
         'button',
@@ -254,47 +319,18 @@ export async function openSetBuilder(anchorUri) {
     bodyFrag.appendChild(biasSection);
 
     // 3. Ranked next-track suggestions.
+    const suggestSection = el('div', 'crate-drawer__section');
+    suggestSection.appendChild(el('span', 'crate-drawer__label', 'Suggestions'));
     if (suggestions.length === 0) {
-      bodyFrag.appendChild(
+      suggestSection.appendChild(
         el('p', 'crate-drawer__empty', 'No remaining unpicked tracks with key data in this list.'),
       );
     } else {
       const list = el('div', 'crate-drawer__list');
-      for (const candidate of suggestions) {
-        const row = el('div', 'crate-drawer__row');
-
-        const infoWrap = el('div', 'crate-picker__title');
-        infoWrap.appendChild(keyChip(candidate.camelot));
-
-        const textWrap = el('div');
-        const label = candidate.artist
-          ? `${candidate.title} — ${candidate.artist}`
-          : candidate.title;
-        textWrap.appendChild(el('div', null, label));
-        const metaParts = [formatBpm(candidate.tempo), candidate.pitch, candidate.move].filter(
-          Boolean,
-        );
-        textWrap.appendChild(el('div', 'crate-picker__meta', metaParts.join(' · ')));
-        infoWrap.appendChild(textWrap);
-
-        const actions = el('div', 'crate-drawer__actions');
-
-        const previewBtn = previewButton(candidate.uri);
-
-        const addBtn = el('button', 'crate-btn crate-btn--primary', '+ Add');
-        addBtn.type = 'button';
-        addBtn.addEventListener('click', async () => {
-          if (!session.pick(candidate)) return;
-          render();
-          await queueTracks([candidate.uri]);
-        });
-
-        actions.append(previewBtn, addBtn);
-        row.append(infoWrap, actions);
-        list.appendChild(row);
-      }
-      bodyFrag.appendChild(list);
+      for (const candidate of suggestions) list.appendChild(suggestionRow(candidate));
+      suggestSection.appendChild(list);
     }
+    bodyFrag.appendChild(suggestSection);
 
     drawer.setBody(bodyFrag);
 

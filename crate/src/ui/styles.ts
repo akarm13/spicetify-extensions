@@ -198,9 +198,22 @@ export function featureCss() {
     display: flex;
     align-items: center;
   }
+  /* Both dividers are one fixed-height line, centred. As borders they took the height of their own
+     group, so the one beside plain text came out shorter than the one beside Next Up's badge. */
+  .crate-np__meta::before,
+  .crate-nextup::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    top: 50%;
+    width: 1px;
+    height: var(--crate-fs-label);
+    transform: translateY(-50%);
+    background: var(--crate-border-strong);
+  }
   .crate-np__meta {
+    position: relative;
     padding-inline-start: var(--crate-s2);
-    border-inline-start: 1px solid var(--crate-border);
     font-size: var(--crate-fs-body);
     font-weight: var(--crate-fw-regular);
     line-height: 1;
@@ -213,14 +226,13 @@ export function featureCss() {
     display: none;
   }
 
-  /* Quiet, accessible Next Up readout: hairline divider, arrow, semantic glyph, Camelot code.
-     Only the main key chip carries a filled hue; Next Up stays restrained. */
+  /* Next Up: divider, up-next icon, the next key as a small badge, a fit icon, muted words. */
   .crate-nextup {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: var(--crate-s1);
     padding-inline-start: var(--crate-s2);
-    border-inline-start: 1px solid var(--crate-border);
     font-family: var(--crate-font);
     font-size: var(--crate-fs-body);
     font-weight: var(--crate-fw-medium);
@@ -232,28 +244,25 @@ export function featureCss() {
   .crate-nextup:empty {
     display: none;
   }
-  .crate-nextup__label {
+  .crate-nextup__icon {
+    display: inline-flex;
+    flex: 0 0 auto;
     color: var(--crate-muted);
-    font-weight: var(--crate-fw-regular);
   }
-  .crate-nextup__code {
-    color: var(--crate-text);
+  .crate-nextup__icon svg {
+    display: block;
+  }
+  .crate-nextup--great .crate-nextup__icon--fit {
+    color: var(--crate-status-ok);
+  }
+  /* A clash is a heads-up about the next track, so amber, never the error red. */
+  .crate-nextup--clash .crate-nextup__icon--fit {
+    color: var(--crate-status-warn);
   }
   .crate-nextup__word {
     font-weight: var(--crate-fw-regular);
     color: var(--crate-muted);
     white-space: nowrap;
-  }
-  /* "Next 9A · good mix": the same middle dot that separates every other value Diaton prints. */
-  .crate-nextup__word::before {
-    content: "· ";
-    color: var(--crate-muted);
-  }
-  .crate-nextup--great .crate-nextup__word {
-    color: var(--crate-status-ok);
-  }
-  .crate-nextup--clash .crate-nextup__word {
-    color: var(--crate-status-err);
   }
 
   /* --- compatible-key filter ------------------------------------------------ */
@@ -310,47 +319,130 @@ export function featureCss() {
     display: flex;
     align-items: center;
     gap: var(--crate-s2);
-    margin-bottom: var(--crate-s2);
+  }
+  .crate-popover__heading {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
   }
   .crate-popover__title {
     font-size: var(--crate-fs-label);
     font-weight: var(--crate-fw-bold);
     letter-spacing: -0.01em;
+    line-height: 1.25;
   }
-  .crate-popover__notes {
-    margin-bottom: var(--crate-s3);
-    padding: var(--crate-s1) var(--crate-s2);
-    border-radius: var(--crate-r-sm);
-    background-color: var(--crate-surface-field);
-    font-size: var(--crate-fs-body);
-    letter-spacing: 0.04em;
+  .crate-popover__sub {
+    color: var(--crate-muted);
+    font-size: var(--crate-fs-small);
     font-variant-numeric: tabular-nums;
-    white-space: normal;
+    line-height: 1.35;
   }
-  .crate-popover__row {
+
+  /* Scale: a one-octave keyboard with the notes lit in the key's colour. */
+  .crate-popover__scale {
+    margin-top: var(--crate-s3);
+  }
+  .crate-popover__keys {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .crate-popover__key {
+    fill: var(--crate-text);
+    stroke: var(--crate-surface);
+  }
+  /* Keys outside the scale recede, so the shape of the scale shows even before the dots. */
+  .crate-popover__key--off {
+    fill: var(--crate-muted);
+    opacity: 0.45;
+  }
+  .crate-popover__black {
+    fill: var(--crate-surface-sunken);
+    stroke: var(--crate-surface);
+  }
+  .crate-popover__dot {
+    fill: var(--crate-muted);
+  }
+  .crate-popover__dot--tonic {
+    stroke: var(--crate-ink-on-text);
+    stroke-width: 1.5;
+  }
+  .crate-popover__notes-line {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--crate-s2);
-    padding: 2px 0;
+    margin-top: var(--crate-s1);
   }
-  .crate-popover__label {
+  .crate-popover__notes {
     color: var(--crate-muted);
     font-size: var(--crate-fs-body);
-    white-space: nowrap;
+    letter-spacing: 0.02em;
+    word-spacing: 0.2em;
+    white-space: pre;
   }
-  .crate-popover__value {
-    font-size: var(--crate-fs-body);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
+  .crate-btn--done {
+    color: var(--crate-status-ok);
   }
-  .crate-popover__chips {
-    display: inline-flex;
-    flex-wrap: wrap;
+
+  /* Neighbours on the wheel, each named by its move. */
+  .crate-popover__section {
+    margin-top: var(--crate-s3);
+    margin-bottom: var(--crate-s1);
+    color: var(--crate-muted);
+    font-size: var(--crate-fs-micro);
+    font-weight: var(--crate-fw-bold);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .crate-popover__moves {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px var(--crate-s1);
+    margin: 0 calc(var(--crate-s1) * -1);
+  }
+  .crate-popover__move {
+    display: flex;
     align-items: center;
-    justify-content: flex-end;
-    gap: var(--crate-s1);
+    gap: var(--crate-s2);
+    min-width: 0;
+    padding: var(--crate-s1);
+    border: 0;
+    border-radius: var(--crate-r-sm);
+    background: transparent;
+    color: var(--crate-text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
   }
+  .crate-popover__move:hover,
+  .crate-popover__move:focus-visible {
+    background: var(--crate-hover);
+  }
+  .crate-popover__move:focus-visible {
+    outline: 2px solid var(--crate-text);
+    outline-offset: -2px;
+  }
+  .crate-popover__move .crate-chip {
+    min-width: var(--crate-chip-code-w);
+  }
+  .crate-popover__move-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.25;
+  }
+  .crate-popover__move-name {
+    font-size: var(--crate-fs-body);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .crate-popover__move-kind {
+    color: var(--crate-muted);
+    font-size: var(--crate-fs-small);
+  }
+
   .crate-popover__actions {
     display: flex;
     align-items: center;
@@ -359,16 +451,22 @@ export function featureCss() {
   }
   .crate-popover__actions .crate-btn {
     flex: 1 1 auto;
+    gap: var(--crate-s1);
     min-height: var(--crate-btn-h-sm);
     padding: 0 var(--crate-s2);
     font-size: var(--crate-fs-body);
   }
   .crate-popover__note {
-    margin-top: var(--crate-s2);
+    display: flex;
+    align-items: center;
+    gap: var(--crate-s1);
+    margin-top: var(--crate-s3);
     color: var(--crate-muted);
     font-size: var(--crate-fs-small);
     line-height: 1.4;
-    opacity: 0.85;
+  }
+  .crate-popover__note svg {
+    flex: 0 0 auto;
   }
   .crate-popover__disagree {
     margin-top: var(--crate-s1);
@@ -753,6 +851,10 @@ export function featureCss() {
     flex-direction: column;
     gap: var(--crate-s2);
   }
+  /* Set, direction and suggestions read as three parts, each with room above its label. */
+  .crate-drawer__section + .crate-drawer__section {
+    margin-top: var(--crate-s4);
+  }
   /* A column of full-width rows, like the suggestions under it, so both lists share one edge. */
   .crate-drawer__trail {
     display: flex;
@@ -803,6 +905,114 @@ export function featureCss() {
     outline: 2px solid var(--crate-text);
     outline-offset: 2px;
   }
+  .crate-drawer__bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--crate-s2);
+  }
+  /* Section labels: the drawer's three parts read as set, direction, suggestions. */
+  .crate-drawer__label {
+    color: var(--crate-muted);
+    font-size: var(--crate-fs-micro);
+    font-weight: var(--crate-fw-bold);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .crate-btn--small {
+    min-height: var(--crate-btn-h-sm);
+    padding: 0 var(--crate-s2);
+    font-size: var(--crate-fs-small);
+  }
+
+  /* Title over artist, as Spotify's own rows show a track. */
+  .crate-track {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.3;
+  }
+  .crate-track__title,
+  .crate-track__sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .crate-track__title {
+    color: var(--crate-text);
+    font-size: var(--crate-fs-body);
+  }
+  .crate-track__sub {
+    display: flex;
+    align-items: center;
+    gap: var(--crate-s1);
+    color: var(--crate-muted);
+    font-size: var(--crate-fs-small);
+  }
+  .crate-track__artist {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Suggestions: key, track, an aligned stats column, then quiet actions. */
+  /* The artist gives way first; the move only truncates once the artist is gone. */
+  .crate-suggest__move {
+    display: inline-flex;
+    flex: 0 1 auto;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    color: var(--crate-text);
+  }
+  .crate-suggest__move > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .crate-suggest__move + .crate-track__artist {
+    flex: 0 1000 auto;
+  }
+  .crate-suggest__move + .crate-track__artist::before {
+    content: "· ";
+    color: var(--crate-muted);
+  }
+  .crate-suggest__fit {
+    display: inline-flex;
+    color: var(--crate-muted);
+  }
+  .crate-suggest__fit svg {
+    width: 12px;
+    height: 12px;
+  }
+  .crate-suggest__fit--great {
+    color: var(--crate-status-ok);
+  }
+  .crate-suggest__fit--clash {
+    color: var(--crate-status-warn);
+  }
+  .crate-suggest__stats {
+    display: flex;
+    flex: 0 0 auto;
+    flex-direction: column;
+    align-items: flex-end;
+    min-width: 58px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+  }
+  .crate-suggest__bpm {
+    color: var(--crate-text);
+    font-size: var(--crate-fs-small);
+  }
+  .crate-suggest__pitch {
+    color: var(--crate-muted);
+    font-size: var(--crate-fs-small);
+  }
+  .crate-suggest__add:hover,
+  .crate-suggest__add:focus-visible {
+    color: var(--crate-status-ok);
+  }
+
   .crate-drawer__list {
     display: flex;
     flex-direction: column;

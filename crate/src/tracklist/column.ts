@@ -20,6 +20,7 @@ let enqueueTrackLookup: ((id: string, row: Element) => void) | null = null;
 
 // Set per render: true while Spotify's own BPM/Key columns suppress ours.
 let mixingHidesBpm = false;
+const shownTracks = new Set<string>();
 
 // Tracks whose metadata we already tried to upgrade this session (prevents refetch loops).
 const upgradeAttempts = new Set<string>();
@@ -292,7 +293,10 @@ function ensureRowCell(trackRow: Element): HTMLElement | null {
  * a scanning surface, so the chip shows the compact notation and the popover carries the detail.
  */
 export function renderCell(info, showBpm, { trackUri = '' }: any = {}) {
-  const container = el('div', 'crate-info crate-animate');
+  // Fade in the first time a track's cell appears, not every time Spotify recycles the row.
+  const fresh = Boolean(trackUri) && !shownTracks.has(trackUri);
+  if (fresh) shownTracks.add(trackUri);
+  const container = el('div', fresh ? 'crate-info crate-animate' : 'crate-info');
   const top = el('div', 'crate-top');
 
   if (CONFIG.key || CONFIG.camelot) {

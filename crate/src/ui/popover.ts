@@ -1,14 +1,24 @@
 import { CONFIG } from '../config.ts';
-import { camelotFromKey, describeCamelot, tempoReadings } from '../music/theory.ts';
+import {
+  camelotFromKey,
+  compatibleKeys,
+  describeCamelot,
+  scaleNotes,
+  scalePitchClasses,
+  tempoReadings,
+} from '../music/theory.ts';
 import { getTrackSourceComparison } from '../spotify/metadata.ts';
 import { setFilter } from '../tracklist/filter.ts';
 import { el } from '../utils/dom.ts';
 import { compactKeyLabel, keyChip } from './chip.ts';
+import { ICON_COPY, ICON_FILTER, ICON_INFO, ICON_SET } from './icons.ts';
+import { chipStyle } from './tokens.ts';
 
 /**
- * Hover/focus popover for the key chip: written key, the seven scale notes, relative key,
- * clickable Camelot neighbours, Copy notes / Filter / Build set actions, and the honest Spotify
- * accuracy note (plus a lazy disagreement check against AUDIO_ATTRIBUTES_V2).
+ * Hover/focus popover for the key chip: the key in full with its tempo, the scale on a one-octave
+ * keyboard with copyable spelled notes, the four neighbours it mixes with (each named by its move,
+ * and a click filters to it), Show matches / Build a set, and the honest one-line accuracy note
+ * (plus a lazy disagreement check against AUDIO_ATTRIBUTES_V2).
  *
  * Mounted on `document.body` so virtualized row clipping cannot cut it off, with managed Tab
  * hand-off so keyboard users reach every control inside the dialog.
@@ -43,119 +53,186 @@ function build() {
 
 function sourceNoteText(source) {
   if (source === 'audio-attributes-v2' || source === 'attributes') {
-    return 'Key from Spotify mixing attributes — about one track in six is misidentified.';
+    return "Spotify's mixing data, as in its Mix view · still an estimate";
   }
-  return 'Key estimated from Spotify — about one track in six is misidentified.';
+  return "Spotify's older estimate · about 1 in 6 keys is wrong";
 }
 
-function createFilterChip(code, tempo) {
-  const label = compactKeyLabel(code);
-  const chip = keyChip(code, {
-    small: true,
-    ariaLabel: `Filter tracks mixing with ${label}`,
-  });
-  chip.setAttribute('role', 'button');
-  chip.tabIndex = 0;
-  chip.title = `Filter by ${label}`;
+const WHITE_KEYS = [0, 2, 4, 5, 7, 9, 11];
+const BLACK_KEYS: Array<[number, number]> = [
+  // pitch class, x offset in white-key widths
+  [1, 1],
+  [3, 2],
+  [6, 4],
+  [8, 5],
+  [10, 6],
+];
 
-  const activate = (event) => {
+/**
+ * One octave from C, piano-coloured, with a dot on each note of the scale in the key's own colour
+ * and a ring on the tonic: the seven notes as a hand would find them, not a list of letters.
+ */
+function keyboard(code) {
+  const pcs = scalePitchClasses(code);
+  const lit = new Set(pcs);
+  const tonic = pcs[0];
+  const hue = CONFIG.camelot ? chipStyle(code)?.fill : null;
+  const W = 20;
+  const H = 36;
+  const BH = 22;
+  const ns = 'http://www.w3.org/2000/svg';
+  const make = (tag, attrs) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  };
+  const root = make('svg', {
+    viewBox: `0 0 ${W * 7} ${H}`,
+    class: 'crate-popover__keys',
+    role: 'img',
+    'aria-label': `Scale on a keyboard: ${scaleNotes(code).join(', ')}`,
+  });
+  const marks = [];
+  const mark = (cx, cy, pc) => {
+    const dot = make('circle', {
+      cx,
+      cy,
+      r: pc === tonic ? 3.25 : 2.75,
+      class: pc === tonic ? 'crate-popover__dot crate-popover__dot--tonic' : 'crate-popover__dot',
+    });
+    if (hue) dot.setAttribute('style', `fill:${hue}`);
+    marks.push(dot);
+  };
+  WHITE_KEYS.forEach((pc, i) => {
+    root.appendChild(
+      make('rect', {
+        x: i * W + 0.5,
+        y: 0.5,
+        width: W - 1,
+        height: H - 1,
+        rx: 2.5,
+        class: lit.has(pc) ? 'crate-popover__key' : 'crate-popover__key crate-popover__key--off',
+      }),
+    );
+    if (lit.has(pc)) mark(i * W + W / 2, H - 7, pc);
+  });
+  for (const [pc, slot] of BLACK_KEYS) {
+    const x = slot * W - 6.5;
+    root.appendChild(
+      make('rect', { x, y: 0.5, width: 13, height: BH, rx: 2, class: 'crate-popover__black' }),
+    );
+    if (lit.has(pc)) mark(x + 6.5, BH - 6, pc);
+  }
+  // Dots last, so a black key never covers a white key's mark.
+  marks.forEach((dot) => root.appendChild(dot));
+  return root;
+}
+
+function iconButton(icon, label, onClick) {
+  const button = el('button', 'crate-btn crate-btn--ghost crate-btn--icon');
+  button.type = 'button';
+  button.innerHTML = icon;
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onClick(button);
+  });
+  return button;
+}
+
+/** A neighbour on the wheel, named by what the move does; picking it filters the list to it. */
+function moveButton(code, move, tempo) {
+  const target = describeCamelot(code);
+  const button = el('button', 'crate-popover__move');
+  button.type = 'button';
+  const keyText = target ? `${target.tonic} ${target.mode}` : code;
+  button.setAttribute('aria-label', `Show tracks that mix with ${compactKeyLabel(code)}, ${move}`);
+  button.title = `Show tracks that mix with ${compactKeyLabel(code)}`;
+  const text = el('span', 'crate-popover__move-text');
+  text.append(
+    el('span', 'crate-popover__move-name', keyText),
+    el('span', 'crate-popover__move-kind', move),
+  );
+  button.append(keyChip(code, { small: true }), text);
+  button.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
     setFilter(code, { tempo });
     close();
-  };
-
-  chip.addEventListener('click', activate);
-  chip.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' || event.key === ' ') activate(event);
   });
-  return chip;
+  return button;
 }
 
 function render(info, meta) {
   popover.textContent = '';
 
-  const head = el('div', 'crate-popover__head');
-  head.append(keyChip(info.code), el('span', 'crate-popover__title', `${info.tonic} ${info.mode}`));
-  popover.appendChild(head);
-
-  popover.appendChild(el('div', 'crate-popover__notes', info.notes.join(' · ')));
-
-  const relative = describeCamelot(info.relative);
   const tempo = tempoReadings(meta.tempo);
   const validTempo = tempo.bpm ?? null;
-  const tempoText = tempo.bpm
-    ? `${tempo.bpm} BPM${tempo.alternate ? ` · ${tempo.alternate.bpm} ${tempo.alternate.label}` : ''}`
-    : null;
 
-  const textRows = [
-    tempoText && ['Tempo', tempoText],
-    [
-      'Relative',
-      CONFIG.camelot
-        ? `${relative?.name ?? info.relative} (${info.relative})`
-        : (relative?.name ?? compactKeyLabel(info.relative)),
-    ],
-  ].filter(Boolean);
-
-  for (const [label, value] of textRows) {
-    const row = el('div', 'crate-popover__row');
-    row.append(
-      el('span', 'crate-popover__label', label),
-      el('span', 'crate-popover__value', value),
+  // Header: the badge, the key in full, the tempo and its other reading.
+  const head = el('div', 'crate-popover__head');
+  const heading = el('div', 'crate-popover__heading');
+  heading.appendChild(el('span', 'crate-popover__title', `${info.tonic} ${info.mode}`));
+  if (tempo.bpm) {
+    heading.appendChild(
+      el(
+        'span',
+        'crate-popover__sub',
+        `${tempo.bpm} BPM${tempo.alternate ? ` · ${tempo.alternate.bpm} ${tempo.alternate.label}` : ''}`,
+      ),
     );
-    popover.appendChild(row);
   }
+  head.append(keyChip(info.code), heading);
+  popover.appendChild(head);
 
-  // Clickable Camelot neighbours that pivot the tracklist filter immediately.
-  const mixRow = el('div', 'crate-popover__row');
-  mixRow.appendChild(el('span', 'crate-popover__label', 'Mix with'));
-  const mixChips = el('div', 'crate-popover__chips');
-  for (const code of info.compatible) {
-    mixChips.appendChild(createFilterChip(code, validTempo));
-  }
-  mixRow.appendChild(mixChips);
-  popover.appendChild(mixRow);
+  // The scale: a keyboard, the spelled notes, and copy.
+  const scale = el('div', 'crate-popover__scale');
+  const notesLine = el('div', 'crate-popover__notes-line');
+  notesLine.append(
+    el('span', 'crate-popover__notes', info.notes.join('  ')),
+    iconButton(ICON_COPY, 'Copy notes', async (button) => {
+      try {
+        await navigator.clipboard.writeText(info.notes.join(' '));
+        button.title = 'Copied';
+        button.classList.add('crate-btn--done');
+      } catch {
+        button.title = 'Copy failed';
+      }
+    }),
+  );
+  scale.append(keyboard(info.code), notesLine);
+  popover.appendChild(scale);
 
-  const energyRow = el('div', 'crate-popover__row');
-  energyRow.appendChild(el('span', 'crate-popover__label', 'Energy boost'));
-  const energyChips = el('div', 'crate-popover__chips');
-  energyChips.appendChild(createFilterChip(info.energy, validTempo));
-  energyRow.appendChild(energyChips);
-  popover.appendChild(energyRow);
+  // What it mixes with, named by the move rather than left as bare codes.
+  const neighbours = compatibleKeys(info.code);
+  popover.appendChild(el('div', 'crate-popover__section', 'Mixes with'));
+  const moves = el('div', 'crate-popover__moves');
+  moves.append(
+    moveButton(neighbours.adjacent[0], '−1', validTempo),
+    moveButton(neighbours.adjacent[1], '+1', validTempo),
+    moveButton(neighbours.relative, 'relative', validTempo),
+    moveButton(neighbours.energy, '+2 energy', validTempo),
+  );
+  popover.appendChild(moves);
 
-  // Quiet action bar: Copy notes, Filter, and (when track URI is known) Build set.
+  // One primary action, one secondary.
   const actions = el('div', 'crate-popover__actions');
-
-  const copy = el('button', 'crate-btn', 'Copy notes');
-  copy.type = 'button';
-  copy.addEventListener('click', async (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    try {
-      await navigator.clipboard.writeText(info.notes.join(' '));
-      copy.textContent = 'Copied';
-    } catch {
-      copy.textContent = 'Copy failed';
-    }
-    clearTimeout(closeTimer);
-    closeTimer = setTimeout(close, 900);
-  });
-  actions.appendChild(copy);
-
-  const filterBtn = el('button', 'crate-btn', 'Filter');
-  filterBtn.type = 'button';
-  filterBtn.addEventListener('click', (event) => {
+  const show = el('button', 'crate-btn crate-btn--primary');
+  show.type = 'button';
+  show.innerHTML = `${ICON_FILTER}<span>Show matches</span>`;
+  show.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
     setFilter(info.code, { tempo: validTempo });
     close();
   });
-  actions.appendChild(filterBtn);
-
+  actions.appendChild(show);
   if (meta.uri) {
-    const buildBtn = el('button', 'crate-btn', 'Build set');
+    const buildBtn = el('button', 'crate-btn');
     buildBtn.type = 'button';
+    buildBtn.innerHTML = `${ICON_SET}<span>Build a set</span>`;
     buildBtn.addEventListener('click', (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -166,11 +243,13 @@ function render(info, meta) {
     });
     actions.appendChild(buildBtn);
   }
-
   popover.appendChild(actions);
 
-  // Honesty note (DESIGN.md): state source and error rate quietly at the point of detail.
-  popover.appendChild(el('div', 'crate-popover__note', sourceNoteText(meta.source)));
+  // Honesty note (DESIGN.md), kept to one quiet line.
+  const note = el('div', 'crate-popover__note');
+  note.innerHTML = ICON_INFO;
+  note.appendChild(el('span', '', sourceNoteText(meta.source)));
+  popover.appendChild(note);
 
   // Lazy single-track disagreement check when the cached key came from `audio-features`.
   if (

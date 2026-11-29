@@ -848,6 +848,7 @@ test('builder.ts: session excludes visited tracks (no ping-pong), supports Undo,
   assert.equal(formatPitchDelta(125, 127), '+1.6%');
   assert.equal(formatPitchDelta(128, 64), '0% (double-time)');
   assert.equal(formatPitchDelta(64, 128), '0% (half-time)');
+  assert.equal(formatPitchDelta(127, 125), '−1.6%', 'a true minus sign, as in the moves');
 });
 
 test('builder.ts: queue-vs-preview separation, abort-on-close, and crate-open-setbuilder event listener', async (t) => {

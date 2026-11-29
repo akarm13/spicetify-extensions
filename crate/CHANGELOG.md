@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+### A calmer Next Up and a clearer key popover
+
+- Next Up no longer looks like an error. It shows the next key as a small badge and an icon for the
+  fit, a green check, a grey level or an amber triangle, with the reason in muted text, instead of
+  red words.
+- The key popover shows the scale on a one-octave keyboard, with each note marked in the key's
+  colour and the tonic ringed, above the spelled notes and a copy button.
+- "Mixes with" names each neighbour by its move (−1, +1, relative, +2 energy) and its key, and a
+  click shows the tracks that mix with it.
+- One primary action, **Show matches**, beside **Build a set**; the accuracy note is one line.
+
+### The same key Spotify shows
+
+- Key and tempo now come from Spotify's mixing data first, the analysis its own Mix view shows, so
+  Diaton's column agrees with Spotify's Key column. The older audio-features data still fills gaps
+  and supplies energy and the other descriptors. Cached tracks re-resolve once.
+
+### Build a set
+
+- Three labelled parts: your set, the energy direction, suggestions.
+- Each suggestion shows the title over the fit icon, the move and the artist, with BPM and pitch in
+  an aligned column. Adding is a quiet ⊕ button instead of a green pill on every row.
+- Moves use the popover's words everywhere ("+2 energy", "−1"), and pitch uses a true minus sign.
+
+### Fixes
+
+- The two dividers in the player bar are the same height. As borders they took the height of their
+  own group, so the one beside the BPM came out shorter than the one beside Next Up.
+- The key badge in the player bar no longer flashes. It redraws only when what it shows changes,
+  and fades in once per track, not on every queue update; track-list cells fade in once too.
+- The download helper's login agent finds Homebrew's ffmpeg, so AIFF works when the helper starts at
+  login. Run `diaton-helper autostart on` once to update an existing install.
+
 ## v1.0.0
 
 Initial release of Diaton.

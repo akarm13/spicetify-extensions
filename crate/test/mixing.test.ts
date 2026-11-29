@@ -154,17 +154,17 @@ test('describeMove returns clean DJ vocabulary and signed steps', () => {
   assert.equal(describeMove('12B', '12B'), 'same key');
   assert.equal(describeMove('12B', '12A'), 'relative');
   assert.equal(describeMove('12B', '1B'), '+1');
-  assert.equal(describeMove('12B', '11B'), '-1');
-  assert.equal(describeMove('12B', '2B'), 'energy boost (+2)');
-  assert.equal(describeMove('8A', '6A'), 'energy drop (-2)');
+  assert.equal(describeMove('12B', '11B'), '−1');
+  assert.equal(describeMove('12B', '2B'), '+2 energy');
+  assert.equal(describeMove('8A', '6A'), '−2 energy');
   assert.equal(describeMove('8A', '9B'), 'diagonal +1');
-  assert.equal(describeMove('8A', '7B'), 'diagonal -1');
+  assert.equal(describeMove('8A', '7B'), 'diagonal −1');
   assert.equal(describeMove('8A', '11B'), 'mood switch');
   assert.equal(describeMove('8B', '5A'), 'mood switch');
   assert.equal(describeMove('8A', '3A'), 'semitone boost (+7)');
-  assert.equal(describeMove('8A', '5A'), '-3 steps');
+  assert.equal(describeMove('8A', '5A'), '−3 steps');
   assert.equal(describeMove('8A', '10B'), 'diagonal +2');
-  assert.equal(describeMove('8A', '6B'), 'diagonal -2');
+  assert.equal(describeMove('8A', '6B'), 'diagonal −2');
   assert.equal(describeMove('8A', null), 'unknown key');
 
   // Never emit unsigned large numbers like "10 steps" or "11 steps".
@@ -203,7 +203,7 @@ test('assessTransition classifies great, ok, clash, and unknown transitions', ()
   // Diagonal ±1 is ok.
   const ok = assessTransition({ camelot: '8A', tempo: 124 }, { camelot: '7B', tempo: 124 });
   assert.equal(ok.level, 'ok');
-  assert.equal(ok.move, 'diagonal -1');
+  assert.equal(ok.move, 'diagonal −1');
 
   // Tritone or large BPM jump or meter mismatch is clash.
   assert.equal(

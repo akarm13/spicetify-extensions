@@ -219,6 +219,16 @@ export function scaleNotes(code) {
   });
 }
 
+/** The scale's seven pitch classes (0 = C), tonic first: what a keyboard diagram lights up. */
+export function scalePitchClasses(code) {
+  const normalized = normalizeCamelot(code);
+  if (!normalized) return [];
+  const [letter, accidental] = TONIC_BY_CAMELOT[normalized];
+  const tonicPitch = (LETTER_PITCH[letter] + accidental + 12) % 12;
+  const steps = normalized.endsWith('A') ? MINOR_STEPS : MAJOR_STEPS;
+  return steps.map((step) => (tonicPitch + step) % 12);
+}
+
 /** Relative major/minor: same number, flipped letter. */
 export function relativeKey(code) {
   const normalized = normalizeCamelot(code);

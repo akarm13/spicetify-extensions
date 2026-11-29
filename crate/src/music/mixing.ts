@@ -228,19 +228,20 @@ export function describeMove(fromCode, toCode) {
   const cw = (b.number - a.number + 12) % 12;
   const sameLetter = a.letter === b.letter;
 
+  // The same words everywhere a move is named (popover, drawers, Next Up), with a true minus sign.
   if (cw === 0 && sameLetter) return 'same key';
   if (cw === 0) return 'relative';
   if (sameLetter && cw === 1) return '+1';
-  if (sameLetter && cw === 11) return '-1';
-  if (sameLetter && cw === 2) return 'energy boost (+2)';
-  if (sameLetter && cw === 10) return 'energy drop (-2)';
+  if (sameLetter && cw === 11) return '−1';
+  if (sameLetter && cw === 2) return '+2 energy';
+  if (sameLetter && cw === 10) return '−2 energy';
   if (!sameLetter && cw === 1) return 'diagonal +1';
-  if (!sameLetter && cw === 11) return 'diagonal -1';
+  if (!sameLetter && cw === 11) return 'diagonal −1';
   if (isParallelMoodSwitch(a, b, cw)) return 'mood switch';
   if (sameLetter && cw === 7) return 'semitone boost (+7)';
 
   const signed = cw <= 6 ? cw : cw - 12;
-  const stepText = `${signed > 0 ? '+' : ''}${signed}`;
+  const stepText = `${signed > 0 ? '+' : '−'}${Math.abs(signed)}`;
   return sameLetter ? `${stepText} steps` : `diagonal ${stepText}`;
 }
 

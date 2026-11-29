@@ -239,3 +239,19 @@ test('addInfoToTrack stamps data-crate-ver without leaking credentials and updat
   assert.notEqual(track.dataset.crateVer, firstVer);
   assert.equal(track.dataset.crateVer.includes('top-secret-token-xyz'), false);
 });
+
+test('a cell fades in the first time its track appears, not every time the row is recycled', (t) => {
+  globalThis.document = {
+    createElement: (tag) => createFakeElement(tag),
+    querySelectorAll: () => [],
+  };
+  t.after(() => {
+    delete globalThis.document;
+  });
+  const info = { v: 4, source: 'audio-attributes-v2', key: 9, mode: 0, tempo: 124 };
+  const uri = 'spotify:track:fadeonce0000000000001';
+  const first = renderCell(info, true, { trackUri: uri });
+  const again = renderCell(info, true, { trackUri: uri });
+  assert.ok(first.className.includes('crate-animate'));
+  assert.ok(!again.className.includes('crate-animate'), 'a recycled row must not flash');
+});

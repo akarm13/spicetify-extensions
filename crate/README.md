@@ -18,10 +18,13 @@ token layer, and the theme's colours wherever Spicetify sets them. The reasoning
 Mixed In Key wheel, so they match the DJ software you already use. Hover or focus a badge for the
 scale popover:
 
-- the seven notes, spelled properly (`F♯ major` gets an `E♯`, not an `F`), with **Copy notes**
-- the tempo and its other reading (`128 BPM · 64 half-time`)
-- the relative key, the keys it mixes with, and the +2 energy boost
-- an honest note that the key is Spotify's estimate, which is wrong about one track in six
+- the key in full with the tempo and its other reading (`128 BPM · 64 half-time`)
+- the scale on a one-octave keyboard, its notes spelled properly (`F♯ major` gets an `E♯`, not an
+  `F`), with a copy button
+- the four keys it mixes with, each named by its move (−1, +1, relative, +2 energy); click one to
+  show the tracks that mix with it
+- **Show matches** and **Build a set**, and an honest one-line note that the key is Spotify's
+  estimate, which is wrong about one track in six
 
 ### Filter by what mixes
 
@@ -50,9 +53,10 @@ only: Diaton never reorders a playlist.
 
 ### Now playing and what's next
 
-The player bar shows the current key and tempo, plus how well the next track in your queue mixes:
-**Next 9A · good mix**, **workable**, or what clashes (**key clash**, **tempo clash**, or **meter
-clash** when the time signatures differ). Hover it for the move and the pitch change.
+The player bar shows the current key and tempo, then the next track in your queue: its key as a
+small badge and an icon for how well it mixes, a green check for a good mix, a grey level for
+workable, an amber triangle for a clash, with the reason (key, tempo or meter) beside it. Hover it
+for the move and the pitch change.
 
 ![Diaton's card in the player bar, with the next track's fit](img/now-playing.png)
 
