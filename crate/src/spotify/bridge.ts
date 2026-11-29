@@ -1,0 +1,477 @@
+import { CONFIG } from '../config.ts';
+import { buildRequestSignal } from './client.ts';
+
+/**
+ * Client for the download helper: create a job, then poll it until it finishes.
+ *
+ * By default that is the local helper (`diaton-helper`) on 127.0.0.1, which needs no token and saves
+ * files straight into a folder. A URL and token in settings point at a remote bridge instead.
+ */
+
+export const LOCAL_HELPER_URL = 'http://127.0.0.1:8787';
+export const HELPER_GUIDE_URL =
+  'https://github.com/akarm13/spicetify-extensions/blob/main/crate/docs/HELPER.md';
+export const HELPER_INSTALL_COMMAND =
+  'uv tool install --python 3.13 "git+https://github.com/akarm13/spicetify-extensions#subdirectory=crate/bridge"';
+export const HELPER_SETUP_COMMAND = 'diaton-helper setup';
+export const UV_INSTALL_URL = 'https://docs.astral.sh/uv/getting-started/installation/';
+export const FFMPEG_URL = 'https://ffmpeg.org/download.html';
+
+const POLL_INTERVAL_MS = 2000;
+const POLL_TIMEOUT_MS = 5 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 15_000;
+const FILE_FETCH_TIMEOUT_MS = 120_000;
+const HEALTH_TIMEOUT_MS = 8_000;
+const DEFAULT_MAX_TRANSIENT_ERRORS = 3;
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+/** The configured remote bridge, or the local helper when no URL is set. */
+export function helperEndpoint(endpoint: any = CONFIG.endpoint) {
+  const trimmed = String(endpoint || '')
+    .trim()
+    .replace(/\/+$/, '');
+  return trimmed || LOCAL_HELPER_URL;
+}
+
+/** True when downloads go to the helper on this machine rather than a remote bridge. */
+export function isLocalHelper(endpoint: any = CONFIG.endpoint) {
+  try {
+    return LOOPBACK_HOSTS.has(new URL(helperEndpoint(endpoint)).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/** What to call the download host in messages: people with the local helper never set up a bridge. */
+export function hostNoun(endpoint: any = CONFIG.endpoint) {
+  return isLocalHelper(endpoint) ? 'the helper' : 'the bridge';
+}
+
+function HostNoun(endpoint: any = CONFIG.endpoint) {
+  return isLocalHelper(endpoint) ? 'The helper' : 'The bridge';
+}
+
+function hostReplied(status) {
+  return `${HostNoun()} replied ${status}`;
+}
+
+function headers(token: any = CONFIG.token, { json = true } = {}) {
+  const out: Record<string, string> = {};
+  // The local helper checks Host and Origin instead; a token is only sent when one is set.
+  if (String(token || '').trim()) out.Authorization = `Bearer ${String(token).trim()}`;
+  if (json) out['Content-Type'] = 'application/json';
+  return out;
+}
+
+function abortableSleep(ms, signal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isTransientError(error, callerSignal) {
+  if (callerSignal?.aborted) return false;
+  if (!error) return false;
+  if (error.status != null) {
+    return error.status >= 500 || error.status === 408 || error.status === 429;
+  }
+  // Network failure or per-request timeout.
+  return true;
+}
+
+/** True when a configured non-empty endpoint sends the bearer token over non-HTTPS non-loopback HTTP. */
+export function isInsecureEndpoint(url) {
+  const trimmed = String(url || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') return false;
+    if (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return false;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function spotifyTrackUrl(uri) {
+  const id = String(uri || '').split(':')[2];
+  if (!id) throw new Error(`Invalid Spotify track URI: ${uri}`);
+  return `https://open.spotify.com/track/${id}`;
+}
+
+export function tidalTrackUrl(id) {
+  return `https://tidal.com/track/${id}`;
+}
+
+/** Sanitize a filename so it is safe on macOS, Linux, and Windows (File System Access API). */
+export function sanitizeFileName(rawName, fallbackExt: any = 'flac') {
+  const base = String(rawName || '')
+    .split(/[\\/]/)
+    .pop();
+
+  let cleaned = String(base || '')
+    // Strip ASCII control characters and DEL.
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    // Replace path/OS illegal characters.
+    .replace(/[<>:"/\\|?*]/g, '_')
+    // Collapse traversal sequences.
+    .replace(/\.\.+/g, '.')
+    // Strip leading/trailing dots and whitespace (disallowed on Windows).
+    .replace(/^[\s.]+|[\s.]+$/g, '')
+    // Collapse excess whitespace.
+    .replace(/\s+/g, ' ');
+
+  if (!cleaned) cleaned = `download.${fallbackExt}`;
+  if (WINDOWS_RESERVED_NAME.test(cleaned)) cleaned = `_${cleaned}`;
+  return cleaned;
+}
+
+/** Queue a download for a full Spotify or Tidal track URL, optionally with metadata and format. */
+export async function createJob(url, { metadata, format, signal }: any = {}) {
+  const body: any = { url };
+  if (metadata && typeof metadata === 'object') body.metadata = metadata;
+  const resolvedFormat = format ?? CONFIG.downloadFormat;
+  if (resolvedFormat) body.format = resolvedFormat;
+
+  const { signal: reqSignal, cleanup } = buildRequestSignal(signal, REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${helperEndpoint()}/jobs`, {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify(body),
+      signal: reqSignal,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error: any = new Error(payload.error || hostReplied(response.status));
+      error.status = response.status;
+      throw error;
+    }
+    return payload;
+  } finally {
+    cleanup();
+  }
+}
+
+async function fetchJob(id, { signal }: any = {}) {
+  const { signal: reqSignal, cleanup } = buildRequestSignal(signal, REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${helperEndpoint()}/jobs/${encodeURIComponent(id)}`, {
+      headers: headers(),
+      signal: reqSignal,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (response.status === 404) {
+      const error: any = new Error(`${hostNoun()} forgot this job (restarted?)`);
+      error.status = 404;
+      throw error;
+    }
+    if (!response.ok) {
+      const error: any = new Error(payload.error || hostReplied(response.status));
+      error.status = response.status;
+      throw error;
+    }
+    return payload;
+  } finally {
+    cleanup();
+  }
+}
+
+/**
+ * Poll a job to completion. Tolerates up to `maxTransientErrors` consecutive transient network or
+ * 5xx glitches before failing. Resolves with the final job payload.
+ */
+export async function waitForJob(
+  id,
+  {
+    onUpdate,
+    signal,
+    pollIntervalMs = POLL_INTERVAL_MS,
+    timeoutMs = POLL_TIMEOUT_MS,
+    maxTransientErrors = DEFAULT_MAX_TRANSIENT_ERRORS,
+  }: any = {},
+) {
+  const started = Date.now();
+  let lastStatus = null;
+  let consecutiveErrors = 0;
+
+  while (Date.now() - started < timeoutMs) {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+
+    try {
+      const job = await fetchJob(id, { signal });
+      consecutiveErrors = 0;
+      if (job.status !== lastStatus) {
+        lastStatus = job.status;
+        if (onUpdate) onUpdate(job);
+      }
+      if (job.status !== 'queued' && job.status !== 'running') return job;
+    } catch (error) {
+      if (!isTransientError(error, signal)) throw error;
+      consecutiveErrors += 1;
+      if (consecutiveErrors > maxTransientErrors) throw error;
+    }
+
+    await abortableSleep(pollIntervalMs, signal);
+  }
+
+  throw new Error(`still downloading after 5 minutes; check ${hostNoun()}`);
+}
+
+/** Re-queue a failed job on the bridge (`POST /jobs/<id>/retry`). */
+export async function retryJob(id, { signal }: any = {}) {
+  const { signal: reqSignal, cleanup } = buildRequestSignal(signal, REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${helperEndpoint()}/jobs/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+      headers: headers(),
+      signal: reqSignal,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error: any = new Error(payload.error || hostReplied(response.status));
+      error.status = response.status;
+      throw error;
+    }
+    return payload;
+  } finally {
+    cleanup();
+  }
+}
+
+/** Delete a job from the bridge (`DELETE /jobs/<id>`), optionally removing its downloaded file. */
+export async function deleteJob(id, { deleteFile = false, signal }: any = {}) {
+  const query = deleteFile ? '?delete_file=1' : '';
+  const { signal: reqSignal, cleanup } = buildRequestSignal(signal, REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${helperEndpoint()}/jobs/${encodeURIComponent(id)}${query}`, {
+      method: 'DELETE',
+      headers: headers(),
+      signal: reqSignal,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error: any = new Error(payload.error || hostReplied(response.status));
+      error.status = response.status;
+      throw error;
+    }
+    return payload;
+  } finally {
+    cleanup();
+  }
+}
+
+/** Check bridge health and backend downloader availability (`music_py_exists || tiddl_available`). */
+export async function testBridge({
+  endpoint = CONFIG.endpoint,
+  token = CONFIG.token,
+  signal,
+  timeoutMs = HEALTH_TIMEOUT_MS,
+}: any = {}) {
+  const cleanEndpoint = helperEndpoint(endpoint);
+  const cleanToken = String(token || '').trim();
+
+  if (!isLocalHelper(cleanEndpoint) && !cleanToken) {
+    return { ok: false, error: 'A remote bridge needs its token.', payload: null };
+  }
+
+  const { signal: reqSignal, cleanup } = buildRequestSignal(signal, timeoutMs);
+  try {
+    const response = await fetch(`${cleanEndpoint}/health`, {
+      headers: headers(cleanToken, { json: false }),
+      signal: reqSignal,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        error: `Bridge replied ${response.status}: ${payload.error || 'no detail'}`,
+        payload,
+      };
+    }
+
+    const reportsBackend = 'music_py_exists' in payload || 'tiddl_available' in payload;
+    if (reportsBackend && !(payload.music_py_exists || payload.tiddl_available)) {
+      return {
+        ok: false,
+        status: response.status,
+        error: 'Bridge is reachable, but neither music.py nor tiddl is available on the host.',
+        payload,
+      };
+    }
+
+    return {
+      ok: true,
+      status: response.status,
+      insecure: isInsecureEndpoint(cleanEndpoint),
+      payload,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error?.name === 'AbortError' || error?.name === 'TimeoutError'
+          ? `${HostNoun(cleanEndpoint)} did not answer in time.`
+          : `Could not reach ${hostNoun(cleanEndpoint)}: ${error.message}`,
+      payload: null,
+    };
+  } finally {
+    cleanup();
+  }
+}
+
+/** Sanitized basename of the file the bridge saved, e.g. "Just A Little Bit More [556277704].flac". */
+export function fileNameFor(job) {
+  const ext = job?.format === 'aiff' ? 'aiff' : 'flac';
+  const saved = String(job?.file || '')
+    .split(/[\\/]/)
+    .pop();
+  if (saved) return sanitizeFileName(saved, ext);
+  const title = job?.track?.title || 'download';
+  return sanitizeFileName(`${title}.${ext}`, ext);
+}
+
+/** Recent jobs, newest first, for the downloads list in settings. */
+export async function listJobs({ signal }: any = {}) {
+  const { signal: reqSignal, cleanup } = buildRequestSignal(signal, REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${helperEndpoint()}/`, {
+      headers: headers(),
+      signal: reqSignal,
+    });
+    if (!response.ok) throw new Error(hostReplied(response.status));
+    const payload = await response.json();
+    return payload.jobs ?? [];
+  } finally {
+    cleanup();
+  }
+}
+
+/**
+ * A link that works without the token: the bridge mints a short-lived signature for it.
+ * Falls back to null when the bridge has no public URL configured.
+ */
+export function signedUrl(job) {
+  return job.download_url ?? null;
+}
+
+/** Fetch the finished audio file from the bridge as a blob, for saving on this machine. */
+export async function fetchFile(job, { signal }: any = {}) {
+  const { signal: reqSignal, cleanup } = buildRequestSignal(signal, FILE_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${helperEndpoint()}/files/${encodeURIComponent(job.id)}`, {
+      // Range isn't needed for a whole-file fetch, but ask for identity to avoid surprises.
+      headers: headers(CONFIG.token, { json: false }),
+      signal: reqSignal,
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      throw new Error(detail.error || hostReplied(response.status));
+    }
+    return { blob: await response.blob(), name: fileNameFor(job) };
+  } finally {
+    cleanup();
+  }
+}
+
+/**
+ * What downloads still need, in order, for the setup checklist and for routing a right-click
+ * Download to it. Each step says whether it is done; `ready` is true when every required one is.
+ */
+export async function helperStatus({
+  format = CONFIG.downloadFormat,
+  check = testBridge,
+}: any = {}) {
+  const local = isLocalHelper();
+  const result = await check();
+  const payload = result.payload || {};
+  const reachable = Boolean(result.payload && result.payload.ok);
+
+  const steps: any[] = [
+    {
+      id: 'helper',
+      ok: reachable,
+      label: local ? 'Download helper running' : 'Bridge reachable',
+      detail: reachable ? `Version ${payload.version || 'unknown'}` : result.error || '',
+    },
+  ];
+  if (reachable) {
+    steps.push({
+      id: 'tiddl',
+      ok: Boolean(payload.tiddl_available || payload.music_py_exists),
+      label: 'tiddl installed',
+    });
+    steps.push({
+      id: 'tidal',
+      // Older bridges do not report it; assume yes rather than nag.
+      ok: payload.tidal_signed_in !== false,
+      label: 'Signed in to Tidal',
+    });
+    if (format === 'aiff') {
+      steps.push({ id: 'ffmpeg', ok: Boolean(payload.ffmpeg_available), label: 'ffmpeg for AIFF' });
+    }
+  }
+
+  const ready = steps.every((step) => step.ok);
+  return {
+    local,
+    reachable,
+    ready,
+    steps,
+    folder: payload.download_root || null,
+    savesLocally: local || payload.mode === 'local',
+    payload,
+    error: result.ok ? null : result.error,
+  };
+}
+
+/** Start Tidal's device sign-in on the helper; resolves with `{status, url?}`. */
+export async function startTidalLogin({ signal }: any = {}) {
+  const { signal: reqSignal, cleanup } = buildRequestSignal(signal, 30_000);
+  try {
+    const response = await fetch(`${helperEndpoint()}/auth/login`, {
+      method: 'POST',
+      headers: headers(),
+      signal: reqSignal,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || hostReplied(response.status));
+    return payload;
+  } finally {
+    cleanup();
+  }
+}
+
+/** Ask the local helper to show a finished file in Finder or Explorer. */
+export async function revealJob(id, { signal }: any = {}) {
+  const { signal: reqSignal, cleanup } = buildRequestSignal(signal, REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${helperEndpoint()}/jobs/${encodeURIComponent(id)}/reveal`, {
+      method: 'POST',
+      headers: headers(),
+      signal: reqSignal,
+    });
+    return response.ok;
+  } finally {
+    cleanup();
+  }
+}

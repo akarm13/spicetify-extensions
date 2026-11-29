@@ -1,0 +1,30 @@
+[Unit]
+Description=Diaton bridge (lossless Tidal download API for the Diaton Spicetify extension)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crate-bridge
+Group=crate-bridge
+WorkingDirectory=/opt/crate
+EnvironmentFile=/etc/crate-bridge.env
+ExecStart=/usr/bin/python3 /opt/crate/bridge.py
+Restart=on-failure
+RestartSec=5
+
+# Sandboxing & privilege hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/crate-bridge /var/lib/crate-bridge/downloads
+
+[Install]
+WantedBy=multi-user.target

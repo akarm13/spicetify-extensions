@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+*.db
+*.db-wal
+*.db-shm
+.env
+*.env
+crate-bridge.env
+test_bridge.py
+.git/

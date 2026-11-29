@@ -1,0 +1,169 @@
+import { debounce } from './utils/dom.ts';
+import { initStyles } from './ui/styles.ts';
+import { disposeKeyPopover, initKeyPopover } from './ui/popover.ts';
+import { CONFIG, loadConfig } from './config.ts';
+import { openSettings } from './ui/settings.ts';
+import { initTrackDb } from './data/trackCache.ts';
+import { initProductState } from './spotify/client.ts';
+import { cancelTrackInfoQueue, queueTrackInfo, setAddInfoToTrack } from './spotify/queue.ts';
+import {
+  addInfoToTrack,
+  updateTracklist,
+  updateRecommendations,
+  setQueueTrackInfo,
+  findTracklistRoots,
+  resetColumnState,
+} from './tracklist/column.ts';
+import { GridCoordinator } from './tracklist/grid.ts';
+import {
+  updateNowPlayingWidget,
+  initNowPlayingListener,
+  mountNowPlaying,
+  unmountNowPlaying,
+  findNowPlayingWidget,
+} from './player/nowPlaying.ts';
+import { registerDownloadMenu } from './download/menu.ts';
+import { clearFilter, initKeyFilter } from './tracklist/filter.ts';
+import { registerSetBuilderMenu } from './setbuilder/builder.ts';
+import { registerSetlistMenu } from './setbuilder/setlist.ts';
+import { clearContextCache } from './spotify/contextTracks.ts';
+import { MENU_ICON } from './ui/icon.ts';
+
+export default async function crate() {
+  while (!Spicetify?.showNotification || !Spicetify?.Platform) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+
+  // Clean up any prior instance on hot-reload so observers and listeners never stack.
+  if (typeof window.__crateDispose === 'function') {
+    try {
+      window.__crateDispose();
+    } catch {}
+  }
+
+  const disposers = [];
+  const registerDispose = (fn) => {
+    if (typeof fn === 'function') disposers.push(fn);
+  };
+
+  loadConfig();
+  initStyles();
+  registerDispose(initKeyFilter());
+  registerDispose(initKeyPopover());
+
+  // Navigation aborts stale queue fetches, clears context cache, and resets manual key filters.
+  const unlistenHistory = Spicetify.Platform.History.listen(() => {
+    cancelTrackInfoQueue();
+    clearContextCache();
+    clearFilter({ keepMatchNowPlaying: true });
+    GridCoordinator.clearSpecCache();
+  });
+  registerDispose(unlistenHistory);
+
+  initTrackDb();
+  await initProductState();
+
+  const settingsMenu = new Spicetify.Menu.Item('Diaton settings', false, openSettings, MENU_ICON);
+  settingsMenu.register();
+  registerDispose(() => settingsMenu.deregister?.());
+  registerDispose(registerDownloadMenu());
+  registerDispose(registerSetBuilderMenu());
+  registerDispose(registerSetlistMenu());
+
+  setQueueTrackInfo(queueTrackInfo);
+  setAddInfoToTrack(addInfoToTrack);
+  registerDispose(initNowPlayingListener());
+
+  const rowObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const row = entry.target;
+        const recommended = row.closest('[data-testid="recommended-track"]') !== null;
+        addInfoToTrack(row, recommended);
+        rowObserver.unobserve(row);
+      }
+    },
+    { rootMargin: '200px' },
+  );
+  registerDispose(() => rowObserver.disconnect());
+
+  const listObservers = new Set<MutationObserver>();
+
+  function createTracklistWatcher(render) {
+    const updates = new WeakMap();
+    return (tracklist, refresh) => {
+      let update = updates.get(tracklist);
+      if (!update) {
+        update = debounce(() => render(tracklist, rowObserver), 50);
+        const obs = new MutationObserver(update);
+        obs.observe(tracklist, { childList: true, subtree: true });
+        listObservers.add(obs);
+        updates.set(tracklist, update);
+      } else if (!refresh) {
+        return;
+      }
+      update();
+    };
+  }
+
+  const watchTracklist = createTracklistWatcher(updateTracklist);
+  const watchRecommendations = createTracklistWatcher(updateRecommendations);
+
+  function main(refresh: any = false) {
+    findTracklistRoots().forEach((tracklist) => watchTracklist(tracklist, refresh));
+
+    document
+      .querySelectorAll('[data-testid="recommended-track"]')
+      .forEach((container) => watchRecommendations(container, refresh));
+
+    const nowPlayingWidget = findNowPlayingWidget();
+    if (!CONFIG.nowPlaying) {
+      unmountNowPlaying();
+    } else if (nowPlayingWidget && (!nowPlayingWidget.querySelector('.crate-np') || refresh)) {
+      if (mountNowPlaying(nowPlayingWidget)) updateNowPlayingWidget();
+    }
+  }
+
+  const discover = debounce(() => main(), 10);
+
+  // Settings apply immediately without clobbering mixing-mode 96px or docked widths.
+  const onConfigChanged = () => {
+    main(true);
+    updateNowPlayingWidget();
+  };
+  document.addEventListener('crate-config-changed', onConfigChanged);
+  registerDispose(() => document.removeEventListener('crate-config-changed', onConfigChanged));
+
+  // The column is hidden in narrow windows, so re-evaluate on resize.
+  const onResize = debounce(() => main(true), 150);
+  window.addEventListener('resize', onResize);
+  registerDispose(() => window.removeEventListener('resize', onResize));
+
+  main();
+
+  // Existing lists observe their own rows. Only structural changes can introduce a new list or widget.
+  const bodyObserver = new MutationObserver((records) => {
+    const structural = records.some(({ addedNodes, removedNodes }: any) =>
+      [...addedNodes, ...removedNodes].some((node) => node.nodeType === Node.ELEMENT_NODE),
+    );
+    if (structural) discover();
+  });
+  bodyObserver.observe(document.body, { childList: true, subtree: true });
+  registerDispose(() => bodyObserver.disconnect());
+
+  window.__crateDispose = () => {
+    cancelTrackInfoQueue();
+    disposeKeyPopover();
+    unmountNowPlaying();
+    resetColumnState();
+    listObservers.forEach((obs) => obs.disconnect());
+    listObservers.clear();
+    while (disposers.length > 0) {
+      const fn = disposers.pop();
+      try {
+        fn();
+      } catch {}
+    }
+  };
+}

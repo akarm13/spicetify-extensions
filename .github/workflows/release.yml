@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crate
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crate/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build-local
+
+      - name: Check the build produced the extension
+        run: test -s dist/diaton.js
+
+      # A tag that disagrees with package.json ships a bundle whose banner lies about its version.
+      - name: Tag matches package.json
+        run: |
+          expected="v$(node -p "require('./package.json').version")"
+          if [ "$expected" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json ($expected)" >&2
+            exit 1
+          fi
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The changelog is the single source of truth for release notes: take the section for
+          # this tag and nothing else.
+          awk -v tag="$GITHUB_REF_NAME" '
+            $0 ~ "^## " tag "$" { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+
+          gh release create "$GITHUB_REF_NAME" dist/diaton.js \
+            --title "Diaton $GITHUB_REF_NAME" \
+            --notes-file notes.md \
+            --verify-tag
+
+      # The Marketplace loads `main` from manifest.json as a <script>, so it needs a committed file:
+      # a release asset is served as a download and will not execute. The `dist` branch holds only
+      # the latest released bundle; it is rewritten on every release, so its history means nothing.
+      - name: Publish the bundle for the Marketplace
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          publish="$RUNNER_TEMP/dist-branch"
+          mkdir -p "$publish"
+          cp dist/diaton.js "$publish/"
+          cd "$publish"
+          git init -q -b dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add diaton.js
+          git commit -q -m "Diaton $GITHUB_REF_NAME"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" dist

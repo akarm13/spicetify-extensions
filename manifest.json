@@ -1,0 +1,16 @@
+[
+  {
+    "name": "Diaton",
+    "description": "Key and BPM in every track row, a scale popover, a key and tempo filter, a set builder with Rekordbox export, and optional lossless downloads.",
+    "preview": "crate/img/preview.png",
+    "main": "https://raw.githubusercontent.com/akarm13/spicetify-extensions/dist/diaton.js",
+    "readme": "crate/README.md",
+    "authors": [
+      {
+        "name": "akarm13",
+        "url": "https://github.com/akarm13"
+      }
+    ],
+    "tags": ["dj", "key", "bpm", "camelot", "harmonic mixing"]
+  }
+]
