@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import concurrent.futures
+import errno
 import hashlib
 import hmac
 import http.client
 import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -343,6 +345,94 @@ class TestSecurityAndInputValidation(unittest.TestCase):
         )
         self.assertEqual(st_meta, 400)
 
+    def test_non_ascii_token_or_signature_is_a_clean_401(self) -> None:
+        # hmac.compare_digest raises TypeError for a non-ASCII str, which used to end the
+        # request in a traceback and a dropped connection instead of an answer.
+        status, _, _ = self.fixture.request(
+            "GET", "/health", headers={"Authorization": "Bearer caf\u00e9"}
+        )
+        self.assertEqual(status, 401)
+
+        status, _, data = self.fixture.request("POST", "/jobs", body={"url": SAMPLE_SPOTIFY_URL})
+        job_id = json.loads(data)["id"]
+        self.fixture.wait_for_status(job_id, {"downloaded"})
+        st, _, _ = self.fixture.request(
+            "GET", f"/files/{job_id}?e=9999999999&t=%C3%A9", auth=False
+        )
+        self.assertEqual(st, 401)
+
+    def test_a_reply_sent_before_the_body_was_read_ends_the_connection(self) -> None:
+        # Keep-alive: the unread body would be parsed as the next request on the connection.
+        smuggled = (
+            f"GET /health HTTP/1.1\r\nHost: localhost\r\n"
+            f"Authorization: Bearer {TEST_TOKEN}\r\n\r\n"
+        )
+        auth_hdr = f"Authorization: Bearer {TEST_TOKEN}\r\n"
+        early_exits = {
+            "401": f"POST /jobs HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(smuggled)}\r\n\r\n",
+            "404": (
+                f"POST /nope HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}"
+                f"Content-Length: {len(smuggled)}\r\n\r\n"
+            ),
+            "400": (
+                f"POST /jobs HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}"
+                "Content-Length: abc\r\n\r\n"
+            ),
+            "404 ": (
+                f"DELETE /jobs/{'0' * 32} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}"
+                f"Content-Length: {len(smuggled)}\r\n\r\n"
+            ),
+        }
+        for expected, head in early_exits.items():
+            raw, _ = self.fixture.send_raw((head + smuggled).encode())
+            text = raw.decode("iso-8859-1")
+            self.assertEqual(text.count("HTTP/1.1 "), 1, f"body was parsed as a request: {head!r}")
+            self.assertTrue(text.startswith(f"HTTP/1.1 {expected.strip()}"), text[:40])
+            self.assertIn("Connection: close\r\n", text)
+
+        # A request whose body was read, or that has none, keeps its connection.
+        body = json.dumps({"url": SAMPLE_SPOTIFY_URL})
+        ok = (
+            f"POST /jobs HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}"
+            f"Content-Length: {len(body)}\r\n\r\n{body}"
+            f"GET /health HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Connection: close\r\n\r\n"
+        )
+        raw, _ = self.fixture.send_raw(ok.encode())
+        text = raw.decode("iso-8859-1")
+        self.assertEqual(text.count("HTTP/1.1 "), 2)
+        self.assertTrue(text.startswith("HTTP/1.1 202"))
+
+    def test_polling_does_not_fill_the_log(self) -> None:
+        status, _, data = self.fixture.request("POST", "/jobs", body={"url": SAMPLE_SPOTIFY_URL})
+        job_id = json.loads(data)["id"]
+        self.fixture.wait_for_status(job_id, {"downloaded"})
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            for path in ("/health", "/jobs", "/jobs?limit=500", "/", f"/jobs/{job_id}"):
+                self.assertEqual(self.fixture.request("GET", path)[0], 200)
+            self.assertEqual(self.fixture.request("HEAD", "/health")[0], 200)
+        self.assertEqual(buf.getvalue(), "")
+
+        # Errors on the same routes, file downloads and anything that changes state still are.
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            self.fixture.request("GET", "/health", auth=False)
+            self.fixture.request("GET", f"/jobs/{'0' * 32}")
+            self.fixture.request("GET", f"/files/{job_id}")
+            self.fixture.request("POST", "/jobs", body={"url": SAMPLE_TIDAL_URL})
+            self.fixture.request("DELETE", f"/jobs/{job_id}")
+        logs = buf.getvalue()
+        for expected in (
+            '"GET /health HTTP/1.1" 401',
+            f'"GET /jobs/{"0" * 32} HTTP/1.1" 404',
+            f'"GET /files/{job_id} HTTP/1.1" 200',
+            '"POST /jobs HTTP/1.1" 202',
+            "queued ",
+            f"deleted job {job_id}",
+        ):
+            self.assertIn(expected, logs)
+
     def test_url_regex_uses_end_of_string_anchor(self) -> None:
         self.assertTrue(bridge.is_allowed_url(SAMPLE_SPOTIFY_URL))
         self.assertTrue(bridge.is_allowed_url(SAMPLE_TIDAL_URL))
@@ -512,6 +602,75 @@ class TestConcurrencyPersistenceAndManagement(unittest.TestCase):
             self.assertEqual(recovered["status"], "downloaded")
         finally:
             fx2.close()
+
+    def test_a_second_instance_leaves_the_first_ones_jobs_alone(self) -> None:
+        db_path = self.root / "live.db"
+        live = bridge.JobStore(db_path)
+        job, _, _ = live.create_or_reuse(SAMPLE_SPOTIFY_URL)
+        live.update(job["id"], status="running")
+        before = live.get(job["id"])
+
+        real_config = bridge.BridgeConfig
+
+        def config() -> bridge.BridgeConfig:
+            return real_config(
+                token=TEST_TOKEN, port=8787, db_path=db_path, download_root=self.root / "dl"
+            )
+
+        in_use = OSError(errno.EADDRINUSE, "Address already in use")
+        with (
+            mock.patch.object(bridge, "ThreadingHTTPServer", side_effect=in_use),
+            mock.patch.object(bridge, "BridgeApp", wraps=bridge.BridgeApp) as app_cls,
+        ):
+            with self.assertRaises(OSError):
+                bridge.create_server(config(), start_worker=False)
+            app_cls.assert_not_called()
+
+            # The remote bridge and the local helper both say so in one line and exit non-zero.
+            with (
+                mock.patch.object(bridge, "TOKEN", TEST_TOKEN),
+                mock.patch.object(bridge, "BridgeConfig", side_effect=config),
+                mock.patch.object(bridge.matcher, "capabilities", return_value={"tiddl_available": True}),
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                bridge.main()
+            self.assertIn("already in use", str(stopped.exception.code))
+            self.assertNotIn("\n", str(stopped.exception.code))
+
+            err = io.StringIO()
+            args = types.SimpleNamespace(dir=str(self.root / "music"), port=8787)
+            with (
+                mock.patch.object(diaton_helper, "data_dir", return_value=self.root),
+                mock.patch.object(bridge, "BridgeConfig", side_effect=lambda **_: config()),
+                mock.patch.object(sys, "stderr", err),
+            ):
+                self.assertEqual(diaton_helper.cmd_run(args), 1)
+            self.assertIn("already in use", err.getvalue())
+            self.assertEqual(err.getvalue().count("\n"), 1)
+            app_cls.assert_not_called()
+
+        # The running job was not flipped back to queued for a second worker to pick up.
+        self.assertEqual(live.get(job["id"]), before)
+        self.assertFalse((self.root / "dl").exists())
+        live.close()
+
+        # With the port free, the app is built after the bind and serves through the handler.
+        class FakeServer:
+            def __init__(self, address, handler_cls) -> None:
+                self.address = address
+                self.RequestHandlerClass = handler_cls
+
+            def server_close(self) -> None:
+                pass
+
+        with mock.patch.object(bridge, "ThreadingHTTPServer", FakeServer):
+            server, app = bridge.create_server(config(), start_worker=False)
+        try:
+            self.assertEqual(server.address, ("127.0.0.1", 8787))
+            self.assertIsNot(server.RequestHandlerClass, bridge.BaseHTTPRequestHandler)
+            self.assertEqual(app.store.get(job["id"])["status"], "queued")
+        finally:
+            app.close()
 
     def test_delete_and_retry_endpoints_and_dedup_before_max_queue(self) -> None:
         attempts = {"count": 0}
@@ -837,7 +996,7 @@ class TestMatcherTaggingAndSubprocess(unittest.TestCase):
             def __init__(self, path: str) -> None:
                 self.tags = FakeID3Tags()
 
-            def save(self) -> None:
+            def save(self, v2_version: int = 4) -> None:
                 saved["aiff"] = list(self.tags.frames)
 
         fake_flac_mod = types.ModuleType("mutagen.flac")
@@ -900,6 +1059,7 @@ class TestMatcherTaggingAndSubprocess(unittest.TestCase):
 
         saved_flac: dict = {}
         saved_aiff_frames: list = []
+        saved_aiff_version: list[int] = []
 
         class FakeFLAC(dict):
             def __init__(self, path: str) -> None:
@@ -929,7 +1089,8 @@ class TestMatcherTaggingAndSubprocess(unittest.TestCase):
                 self.path = path
                 self.tags = FakeID3Tags()
 
-            def save(self) -> None:
+            def save(self, v2_version: int = 4) -> None:
+                saved_aiff_version.append(v2_version)
                 saved_aiff_frames.clear()
                 saved_aiff_frames.extend(self.tags.frames)
 
@@ -976,6 +1137,10 @@ class TestMatcherTaggingAndSubprocess(unittest.TestCase):
             self.assertIn("TKEY", frame_names)
             self.assertIn("COMM", frame_names)
             self.assertIn("TSRC", frame_names)
+            # ID3v2.3 with UTF-16 text, which is what ffmpeg wrote and what CDJs read.
+            self.assertEqual(saved_aiff_version, [3])
+            written = [frame for name, frame in saved_aiff_frames if name != "APIC"]
+            self.assertEqual({frame["encoding"] for frame in written}, {1})
 
         # Missing mutagen is non-fatal and returns a warning.
         with mock.patch.dict(sys.modules, {"mutagen.flac": None}):
@@ -1006,6 +1171,156 @@ class TestMatcherTaggingAndSubprocess(unittest.TestCase):
         with mock.patch.object(matcher, "find_ffmpeg", return_value=None):
             with self.assertRaises(RuntimeError):
                 matcher.transcode_to_aiff(src, download_root=self.root)
+
+    def test_existing_file_lookup_matches_the_exact_id_and_the_right_format(self) -> None:
+        def touch(name: str, mtime: float) -> Path:
+            path = self.root / name
+            path.write_bytes(b"x")
+            os.utime(path, (mtime, mtime))
+            return path.resolve()
+
+        other = touch("Artist - Other [1234567].flac", 300)
+        files = matcher._snapshot_audio_files(self.root)
+        # 123456 is not "[1234567]", however new that file is.
+        self.assertIsNone(matcher._existing_file_for_id(files, 123456))
+        self.assertEqual(matcher._existing_file_for_id(files, 1234567), other)
+
+        aiff = touch("Artist - Track [123456].aiff", 200)
+        files = matcher._snapshot_audio_files(self.root)
+        # Only an AIFF of this track: fine for AIFF, never handed back as the FLAC.
+        self.assertEqual(matcher._existing_file_for_id(files, 123456, "aiff"), aiff)
+        self.assertIsNone(matcher._existing_file_for_id(files, 123456, "flac"))
+        self.assertEqual(
+            matcher._find_downloaded_file(self.root, files, "", 123456, "flac"), (None, False)
+        )
+
+        flac = touch("Artist - Track [123456].flac", 100)
+        files = matcher._snapshot_audio_files(self.root)
+        # Both there: each request gets its own, though the AIFF is the newer file.
+        self.assertEqual(matcher._existing_file_for_id(files, 123456, "flac"), flac)
+        self.assertEqual(matcher._existing_file_for_id(files, 123456, "aiff"), aiff)
+        self.assertEqual(
+            matcher._find_downloaded_file(self.root, files, "", 123456, "flac"), (flac, True)
+        )
+
+        # An AIFF request with an AIFF on disk does not run tiddl at all.
+        with mock.patch.object(matcher, "run_subprocess") as run_mock:
+            self.assertEqual(
+                matcher.download_with_tiddl(123456, download_root=self.root, output_format="aiff"),
+                (aiff, True),
+            )
+            run_mock.assert_not_called()
+
+        # With only the FLAC, an AIFF request gets the FLAC to transcode.
+        aiff.unlink()
+        files = matcher._snapshot_audio_files(self.root)
+        self.assertEqual(matcher._existing_file_for_id(files, 123456, "aiff"), flac)
+
+    def test_aiff_request_removes_only_the_flac_it_downloaded(self) -> None:
+        def fake_run(cmd, **_):
+            Path(cmd[-1]).write_bytes(b"FORM-aiff-output")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def postprocess(status: str, source: Path, root: Path | None = None) -> dict:
+            with (
+                mock.patch.object(matcher, "find_ffmpeg", return_value="/usr/bin/ffmpeg"),
+                mock.patch.object(matcher, "run_subprocess", side_effect=fake_run),
+                mock.patch.object(matcher, "tag_audio_file", return_value={"tagged": True}),
+                mock.patch.object(matcher, "probe_audio", return_value={}),
+            ):
+                return matcher._postprocess_result(
+                    {"status": status, "file": str(source)},
+                    metadata={},
+                    output_format="aiff",
+                    download_root=root or self.root,
+                    timeout=60,
+                )
+
+        fetched = self.root / "Artist - New [1].flac"
+        fetched.write_bytes(b"fLaC")
+        result = postprocess("downloaded", fetched)
+        self.assertEqual(result["file"], str(fetched.with_suffix(".aiff").resolve()))
+        self.assertTrue(Path(result["file"]).is_file())
+        self.assertFalse(fetched.exists(), "the FLAC fetched only for the AIFF is left behind")
+
+        # A FLAC that was already there is the user's, from an earlier FLAC request.
+        kept = self.root / "Artist - Mine [2].flac"
+        kept.write_bytes(b"fLaC")
+        result = postprocess("exists", kept)
+        self.assertTrue(Path(result["file"]).is_file())
+        self.assertTrue(kept.exists())
+
+        # A failed transcode loses nothing.
+        failing = self.root / "Artist - Fails [3].flac"
+        failing.write_bytes(b"fLaC")
+        with (
+            mock.patch.object(matcher, "find_ffmpeg", return_value="/usr/bin/ffmpeg"),
+            mock.patch.object(
+                matcher,
+                "run_subprocess",
+                return_value=subprocess.CompletedProcess([], 1, "", "boom"),
+            ),
+        ):
+            result = matcher._postprocess_result(
+                {"status": "downloaded", "file": str(failing)},
+                metadata={},
+                output_format="aiff",
+                download_root=self.root,
+                timeout=60,
+            )
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(failing.exists())
+
+        # Nothing outside the download root is ever touched.
+        inside = self.root / "inside"
+        inside.mkdir()
+        outside = self.root / "Artist - Elsewhere [4].flac"
+        outside.write_bytes(b"fLaC")
+        result = postprocess("downloaded", outside, root=inside)
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(outside.exists())
+
+        # An AIFF that was already there needs no ffmpeg, and is not removed as its own source.
+        ready = self.root / "Artist - Ready [5].aiff"
+        ready.write_bytes(b"FORM")
+        with (
+            mock.patch.object(matcher, "find_ffmpeg", return_value=None),
+            mock.patch.object(matcher, "tag_audio_file", return_value={"tagged": False}),
+            mock.patch.object(matcher, "probe_audio", return_value={}),
+        ):
+            result = matcher._postprocess_result(
+                {"status": "downloaded", "file": str(ready)},
+                metadata={},
+                output_format="aiff",
+                download_root=self.root,
+                timeout=60,
+            )
+        self.assertEqual(result["format"], "aiff")
+        self.assertTrue(ready.exists())
+
+    @unittest.skipUnless(matcher.mutagen_available(), "mutagen is not installed")
+    def test_aiff_tags_are_written_as_id3v23_by_the_real_mutagen(self) -> None:
+        from mutagen.aiff import AIFF
+
+        # The smallest valid AIFF: a COMM chunk (stereo, 16-bit, 44.1 kHz) and four silent frames.
+        rate_44100 = bytes.fromhex("400eac44000000000000")
+        comm = b"COMM" + struct.pack(">IhIh", 18, 2, 4, 16) + rate_44100
+        ssnd = b"SSND" + struct.pack(">III", 8 + 16, 0, 0) + bytes(16)
+        path = self.root / "real.aiff"
+        path.write_bytes(b"FORM" + struct.pack(">I", 4 + len(comm) + len(ssnd)) + b"AIFF" + comm + ssnd)
+
+        outcome = matcher.tag_audio_file(
+            path, {"bpm": 124, "camelot": "8A", "key": "Am", "comment": "Zürich edit", "isrc": "USRC17607839"}
+        )
+        self.assertEqual(outcome, {"tagged": True, "format": "aiff"})
+
+        tags = AIFF(str(path)).tags
+        self.assertEqual(tags.version, (2, 3, 0))
+        self.assertEqual(tags["TBPM"].text, ["124"])
+        self.assertEqual(tags["TKEY"].text, ["8A"])
+        self.assertEqual(tags.getall("COMM")[0].text, ["8A · Am · Zürich edit"])
+        for frame in tags.values():
+            self.assertEqual(int(frame.encoding), 1, frame.FrameID)
 
     def test_subprocess_timeout_kills_process_group(self) -> None:
         pid_file = self.root / "grandchild.pid"
@@ -1210,6 +1525,63 @@ class TestTidalSignIn(unittest.TestCase):
         self.assertEqual(first, {"status": "pending", "url": "https://link.tidal.com/ZXCVB"})
         self.assertEqual(second, first)
         self.assertEqual(started, [["/bin/tiddl", "auth", "login", "--no-browser"]])
+
+    def test_login_runner_gives_up_on_a_silent_tiddl_and_can_be_used_again(self) -> None:
+        procs: list = []
+
+        class SilentOutput:
+            """A pipe on which nothing arrives until the process is killed."""
+
+            def __init__(self) -> None:
+                self.closed = threading.Event()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self) -> str:
+                self.closed.wait(timeout=10)
+                raise StopIteration
+
+        class SilentProc:
+            def __init__(self, cmd, **_):
+                self.stdout = SilentOutput()
+                self.killed = False
+                self.waited = False
+                procs.append(self)
+
+            def poll(self):
+                return -9 if self.killed else None
+
+            def wait(self):
+                self.waited = True
+                return -9
+
+            def kill(self):
+                self.killed = True
+                self.stdout.closed.set()
+
+        runner = tidal_auth.LoginRunner(
+            find_tiddl=lambda: "/bin/tiddl", is_signed_in=lambda: False, popen=SilentProc
+        )
+        outcomes: list[dict] = []
+
+        def attempt() -> None:
+            outcomes.append(runner.start())
+
+        with mock.patch.object(tidal_auth, "LOGIN_URL_TIMEOUT_S", 0.05):
+            # The second call is the one that used to hang for good, waiting on the lock.
+            for _ in range(2):
+                thread = threading.Thread(target=attempt, daemon=True)
+                thread.start()
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive(), "sign-in is stuck on a tiddl that prints nothing")
+
+        self.assertEqual(
+            outcomes, [{"status": "error", "error": "tiddl did not print a sign-in link"}] * 2
+        )
+        self.assertEqual(len(procs), 2)
+        self.assertTrue(all(proc.killed and proc.waited for proc in procs))
+        self.assertFalse(runner._lock.locked())
 
     def test_login_runner_skips_when_already_signed_in(self) -> None:
         runner = tidal_auth.LoginRunner(find_tiddl=lambda: None, is_signed_in=lambda: True)

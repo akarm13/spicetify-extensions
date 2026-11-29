@@ -34,6 +34,7 @@ Endpoints (remote mode: all require `Authorization: Bearer <TIDDL_TOKEN>` except
 from __future__ import annotations
 
 import dataclasses
+import errno
 import hashlib
 import hmac
 import json
@@ -94,6 +95,8 @@ TIDAL_TRACK = re.compile(
     r"^https://(?:www\.|listen\.)?tidal\.com/(?:browse/)?track/\d+\Z"
 )
 REDACT_QUERY_RE = re.compile(r"([?&](?:e|t|token|sig)=)[^&\s\"']+", re.IGNORECASE)
+# What the extension polls every couple of seconds: health, the job list and one job's status.
+POLLED_ROUTE_RE = re.compile(r"/(?:health|jobs(?:/[0-9a-f]{32})?)?\Z")
 
 MIME_TYPES = {
     ".flac": "audio/flac",
@@ -116,6 +119,15 @@ def is_allowed_url(url: str) -> bool:
 def redact_log_text(text: str) -> str:
     """Scrub signed query parameters (?e=...&t=...) from access log messages."""
     return REDACT_QUERY_RE.sub(r"\1[REDACTED]", text)
+
+
+def secrets_match(given: str, expected: str) -> bool:
+    """Constant-time comparison of two secrets.
+
+    Compared as bytes: `hmac.compare_digest` raises TypeError for a `str` with non-ASCII
+    characters, and what the caller sends is not ours to trust.
+    """
+    return hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
 
 
 def signing_key(token: str) -> bytes:
@@ -696,6 +708,21 @@ def make_handler(app: BridgeApp) -> type[BaseHTTPRequestHandler]:
             safe = redact_log_text(rendered)
             sys.stderr.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {safe}\n")
 
+        def log_request(self, code: Any = "-", size: Any = "-") -> None:
+            # The extension polls every two seconds, and a line per poll fills the log with
+            # nothing. Errors, file downloads, POSTs and DELETEs are still logged.
+            try:
+                succeeded = int(code) < 400
+            except (TypeError, ValueError):
+                succeeded = False
+            if (
+                succeeded
+                and self.command in {"GET", "HEAD"}
+                and POLLED_ROUTE_RE.match(urlparse(self.path).path)
+            ):
+                return
+            super().log_request(code, size)
+
         def _cors_origin(self) -> str:
             req_origin = (self.headers.get("Origin") or "").strip()
             if req_origin and req_origin in app.allowed_origins:
@@ -721,11 +748,27 @@ def make_handler(app: BridgeApp) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Vary", "Origin")
 
+        def has_unread_body(self) -> bool:
+            if getattr(self, "_body_read", False):
+                return False
+            if self.headers.get("Transfer-Encoding"):
+                return True
+            return (self.headers.get("Content-Length") or "").strip() not in {"", "0"}
+
         def reply(self, code: int, payload: dict[str, Any], *, head_only: bool = False) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            # A reply sent before the request body was read (401, 404, a bad Content-Length)
+            # leaves that body in the socket, where keep-alive would parse it as the next
+            # request. Such a connection ends here.
+            drop_connection = self.has_unread_body()
+            self._body_read = False
+            if drop_connection:
+                self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            if drop_connection:
+                self.send_header("Connection", "close")
             self.cors()
             self.end_headers()
             if not head_only:
@@ -754,7 +797,7 @@ def make_handler(app: BridgeApp) -> type[BaseHTTPRequestHandler]:
             header = self.headers.get("Authorization", "")
             if not header.startswith("Bearer "):
                 return False
-            return hmac.compare_digest(header[7:].strip(), app.config.token)
+            return secrets_match(header[7:].strip(), app.config.token)
 
         def file_auth_status(self, job_id: str, query: dict[str, list[str]]) -> tuple[int, str | None]:
             """Check bearer auth or signed link; returns (200|400|401, error_message)."""
@@ -776,7 +819,7 @@ def make_handler(app: BridgeApp) -> type[BaseHTTPRequestHandler]:
             if expires_int < now():
                 return (401, "unauthorized")
             expected = sign(job_id, expires_int, token=app.config.token)
-            if not hmac.compare_digest(signature, expected):
+            if not secrets_match(signature, expected):
                 return (401, "unauthorized")
             return (200, None)
 
@@ -997,12 +1040,12 @@ def make_handler(app: BridgeApp) -> type[BaseHTTPRequestHandler]:
                 self.reply(400, {"error": "empty body"})
                 return
             if length > MAX_BODY_BYTES:
-                self.close_connection = True
                 self.reply(413, {"error": "request body too large"})
                 return
 
             try:
                 raw_body = self.rfile.read(length)
+                self._body_read = True
                 body = json.loads(raw_body)
             except (json.JSONDecodeError, UnicodeDecodeError, OSError):
                 self.reply(400, {"error": "invalid json"})
@@ -1109,17 +1152,30 @@ def create_server(
     """Create a configured ThreadingHTTPServer and BridgeApp pair."""
     if config.local and host not in LOOPBACK_HOSTS:
         raise ValueError("the local helper only listens on loopback; set a token for remote use")
-    app = BridgeApp(
-        config,
-        processor=processor,
-        capabilities_fn=capabilities_fn,
-        start_worker=start_worker,
-        login_fn=login_fn,
-        reveal_fn=reveal_fn,
-    )
-    server = ThreadingHTTPServer((host, config.port), make_handler(app))
+    # Bind before anything else. Building the app re-queues interrupted jobs and starts a worker,
+    # and if another instance already holds the port those are its jobs: taking them would start
+    # a second tiddl on a file the first is still writing. A failed bind raises here, with the
+    # database untouched. Nothing is accepted until serve_forever(), so the handler can follow.
+    server = ThreadingHTTPServer((host, config.port), BaseHTTPRequestHandler)
     server.daemon_threads = True
+    try:
+        app = BridgeApp(
+            config,
+            processor=processor,
+            capabilities_fn=capabilities_fn,
+            start_worker=start_worker,
+            login_fn=login_fn,
+            reveal_fn=reveal_fn,
+        )
+    except BaseException:
+        server.server_close()
+        raise
+    server.RequestHandlerClass = make_handler(app)
     return (server, app)
+
+
+def port_in_use(error: OSError) -> bool:
+    return error.errno == errno.EADDRINUSE
 
 
 def main() -> None:
@@ -1138,7 +1194,12 @@ def main() -> None:
         )
 
     config = BridgeConfig()
-    server, app = create_server(config, host=HOST)
+    try:
+        server, app = create_server(config, host=HOST)
+    except OSError as error:
+        if not port_in_use(error):
+            raise
+        sys.exit(f"crate-bridge: {HOST}:{config.port} is already in use; is another bridge running?")
     print(f"crate-bridge listening on {HOST}:{config.port}", flush=True)
     try:
         server.serve_forever()

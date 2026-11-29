@@ -18,9 +18,15 @@ export const UV_INSTALL_URL = 'https://docs.astral.sh/uv/getting-started/install
 export const FFMPEG_URL = 'https://ffmpeg.org/download.html';
 
 const POLL_INTERVAL_MS = 2000;
-const POLL_TIMEOUT_MS = 5 * 60 * 1000;
+// The helper works through its queue one job at a time and allows a job 300 s to download plus
+// 180 s to transcode. It stamps a job only when its status changes, so "no progress" is measured
+// per status: how long it may sit in the queue, and how long it may run. The cap bounds both.
+const POLL_QUEUED_TIMEOUT_MS = 15 * 60 * 1000;
+const POLL_RUNNING_TIMEOUT_MS = 10 * 60 * 1000;
+const POLL_TIMEOUT_MS = 20 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15_000;
-const FILE_FETCH_TIMEOUT_MS = 120_000;
+// A 24-bit FLAC over a slow tailnet link takes minutes; the transfer is not the place to give up.
+const FILE_FETCH_TIMEOUT_MS = 10 * 60 * 1000;
 const HEALTH_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_TRANSIENT_ERRORS = 3;
 
@@ -57,12 +63,22 @@ function hostReplied(status) {
   return `${HostNoun()} replied ${status}`;
 }
 
-function headers(token: any = CONFIG.token, { json = true } = {}) {
+function headers({ endpoint = CONFIG.endpoint, token = CONFIG.token, json = true }: any = {}) {
   const out: Record<string, string> = {};
-  // The local helper checks Host and Origin instead; a token is only sent when one is set.
-  if (String(token || '').trim()) out.Authorization = `Bearer ${String(token).trim()}`;
+  // With no URL set this is the local helper, which checks Host and Origin instead. A token left
+  // in settings from an earlier remote bridge is not its business, nor that of whatever else
+  // might be listening on that port. A URL that was typed in gets the token, loopback or not:
+  // it may be a tunnel to a bridge that wants it.
+  const forDefaultHelper = !String(endpoint || '').trim();
+  const bearer = String(token || '').trim();
+  if (bearer && !forDefaultHelper) out.Authorization = `Bearer ${bearer}`;
   if (json) out['Content-Type'] = 'application/json';
   return out;
+}
+
+function minutes(ms) {
+  const count = Math.round(ms / 60_000);
+  return `${count} minute${count === 1 ? '' : 's'}`;
 }
 
 function abortableSleep(ms, signal) {
@@ -196,6 +212,10 @@ async function fetchJob(id, { signal }: any = {}) {
 /**
  * Poll a job to completion. Tolerates up to `maxTransientErrors` consecutive transient network or
  * 5xx glitches before failing. Resolves with the final job payload.
+ *
+ * It gives up for lack of progress, not for total time: the clock restarts whenever the job's
+ * status or `updated` stamp changes, so time spent queued behind other downloads does not count
+ * against the download itself. `timeoutMs` caps the whole wait all the same.
  */
 export async function waitForJob(
   id,
@@ -204,14 +224,18 @@ export async function waitForJob(
     signal,
     pollIntervalMs = POLL_INTERVAL_MS,
     timeoutMs = POLL_TIMEOUT_MS,
+    queuedTimeoutMs = POLL_QUEUED_TIMEOUT_MS,
+    runningTimeoutMs = POLL_RUNNING_TIMEOUT_MS,
     maxTransientErrors = DEFAULT_MAX_TRANSIENT_ERRORS,
   }: any = {},
 ) {
   const started = Date.now();
+  let progressAt = started;
+  let lastStamp = null;
   let lastStatus = null;
   let consecutiveErrors = 0;
 
-  while (Date.now() - started < timeoutMs) {
+  while (true) {
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
@@ -219,6 +243,11 @@ export async function waitForJob(
     try {
       const job = await fetchJob(id, { signal });
       consecutiveErrors = 0;
+      const stamp = `${job.status}@${job.updated ?? ''}`;
+      if (stamp !== lastStamp) {
+        lastStamp = stamp;
+        progressAt = Date.now();
+      }
       if (job.status !== lastStatus) {
         lastStatus = job.status;
         if (onUpdate) onUpdate(job);
@@ -230,10 +259,20 @@ export async function waitForJob(
       if (consecutiveErrors > maxTransientErrors) throw error;
     }
 
+    const now = Date.now();
+    if (now - started >= timeoutMs) {
+      throw new Error(`still not finished after ${minutes(timeoutMs)}; check ${hostNoun()}`);
+    }
+    const running = lastStatus === 'running';
+    const allowance = running ? runningTimeoutMs : queuedTimeoutMs;
+    if (now - progressAt >= allowance) {
+      throw new Error(
+        `still ${running ? 'downloading' : 'queued'} after ${minutes(allowance)}; check ${hostNoun()}`,
+      );
+    }
+
     await abortableSleep(pollIntervalMs, signal);
   }
-
-  throw new Error(`still downloading after 5 minutes; check ${hostNoun()}`);
 }
 
 /** Re-queue a failed job on the bridge (`POST /jobs/<id>/retry`). */
@@ -296,7 +335,7 @@ export async function testBridge({
   const { signal: reqSignal, cleanup } = buildRequestSignal(signal, timeoutMs);
   try {
     const response = await fetch(`${cleanEndpoint}/health`, {
-      headers: headers(cleanToken, { json: false }),
+      headers: headers({ endpoint, token: cleanToken, json: false }),
       signal: reqSignal,
     });
     const payload = await response.json().catch(() => ({}));
@@ -399,7 +438,17 @@ export async function downloadedFilesByTrack({ signal }: any = {}) {
  * Falls back to null when the bridge has no public URL configured.
  */
 export function signedUrl(job) {
-  return job.download_url ?? null;
+  // This is opened in the system browser and copied to the clipboard, so it is taken only as what
+  // it should be: an absolute web link. Anything else the bridge might send (javascript:, file:,
+  // a relative path) counts as no link.
+  const raw = job?.download_url;
+  if (typeof raw !== 'string') return null;
+  try {
+    const { protocol } = new URL(raw);
+    return protocol === 'http:' || protocol === 'https:' ? raw : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Fetch the finished audio file from the bridge as a blob, for saving on this machine. */
@@ -408,7 +457,7 @@ export async function fetchFile(job, { signal }: any = {}) {
   try {
     const response = await fetch(`${helperEndpoint()}/files/${encodeURIComponent(job.id)}`, {
       // Range isn't needed for a whole-file fetch, but ask for identity to avoid surprises.
-      headers: headers(CONFIG.token, { json: false }),
+      headers: headers({ json: false }),
       signal: reqSignal,
     });
     if (!response.ok) {

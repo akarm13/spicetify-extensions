@@ -32,6 +32,7 @@ if _THIS_DIR not in sys.path:
 import tidal_auth  # noqa: E402
 
 AUDIO_EXTENSIONS = {".flac", ".aiff", ".aif", ".wav", ".m4a", ".mp3"}
+AIFF_EXTENSIONS = {".aiff", ".aif"}
 SUPPORTED_FORMATS = ("flac", "aiff")
 DURATION_DRIFT_THRESHOLD_S = 5.0
 
@@ -788,16 +789,17 @@ def transcode_to_aiff(
     timeout: int = 180,
 ) -> Path:
     """Transcode an audio file to CDJ-safe 16-bit/44.1kHz AIFF, preserving cover art."""
-    ffmpeg = find_ffmpeg()
-    if not ffmpeg:
-        raise RuntimeError("ffmpeg is required for AIFF transcoding but was not found on PATH")
-
     src = Path(source_path).resolve()
     root = Path(download_root).resolve()
     src.relative_to(root)  # raises ValueError if outside root
 
-    if src.suffix.lower() in {".aiff", ".aif"}:
+    # Already an AIFF: nothing to convert, so nothing to need ffmpeg for.
+    if src.suffix.lower() in AIFF_EXTENSIONS:
         return src
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required for AIFF transcoding but was not found on PATH")
 
     dest = src.with_suffix(".aiff")
     fd, tmp_name = tempfile.mkstemp(prefix=".crate-", suffix=".aiff", dir=str(dest.parent))
@@ -867,6 +869,10 @@ def build_dj_comment(metadata: dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
+# UTF-16 with a byte-order mark: the Unicode text encoding ID3v2.3 has. UTF-8 (3) is v2.4 only.
+ID3V23_ENCODING = 1
+
+
 def tag_audio_file(
     file_path: str | Path, metadata: dict[str, Any] | None, *, overwrite: bool = True
 ) -> dict[str, Any]:
@@ -923,23 +929,27 @@ def tag_audio_file(
             audio.save()
             return {"tagged": True, "format": "flac"}
 
-        if suffix in {".aiff", ".aif"}:
+        if suffix in AIFF_EXTENSIONS:
             audio = AIFF(str(path))
             if audio.tags is None:
                 audio.add_tags()
             # Existing APIC cover art frames remain untouched when setting individual frames.
             if bpm_str and (overwrite or not audio.tags.getall("TBPM")):
                 audio.tags.delall("TBPM")
-                audio.tags.add(TBPM(encoding=3, text=[bpm_str]))
+                audio.tags.add(TBPM(encoding=ID3V23_ENCODING, text=[bpm_str]))
             if initial_key and (overwrite or not audio.tags.getall("TKEY")):
                 audio.tags.delall("TKEY")
-                audio.tags.add(TKEY(encoding=3, text=[initial_key]))
+                audio.tags.add(TKEY(encoding=ID3V23_ENCODING, text=[initial_key]))
             if comment and (overwrite or not audio.tags.getall("COMM")):
                 audio.tags.delall("COMM")
-                audio.tags.add(COMM(encoding=3, lang="eng", desc="", text=[comment]))
+                audio.tags.add(
+                    COMM(encoding=ID3V23_ENCODING, lang="eng", desc="", text=[comment])
+                )
             if isrc and not audio.tags.getall("TSRC"):
-                audio.tags.add(TSRC(encoding=3, text=[isrc]))
-            audio.save()
+                audio.tags.add(TSRC(encoding=ID3V23_ENCODING, text=[isrc]))
+            # mutagen saves ID3v2.4 unless told otherwise. ffmpeg wrote this file's tag as v2.3,
+            # and v2.3 is what Rekordbox and older CDJs read reliably.
+            audio.save(v2_version=3)
             return {"tagged": True, "format": "aiff"}
     except Exception as exc:
         return {"tagged": False, "warning": f"DJ metadata tagging failed: {exc}"}
@@ -960,11 +970,32 @@ def _snapshot_audio_files(download_root: Path) -> dict[Path, float]:
     return snapshot
 
 
+def _existing_file_for_id(
+    files: dict[Path, float], tidal_id: str | int, output_format: str = "flac"
+) -> Path | None:
+    """An earlier download of this Tidal ID that suits the format asked for, newest first.
+
+    The ID is matched as the whole `[<id>]` token the output template writes: as a bare substring
+    123456 would also match "[1234567]". For AIFF, an AIFF made earlier is the answer and the
+    lossless source is second best, to be transcoded. For FLAC only the source will do: an AIFF
+    handed back there would be served as a FLAC.
+    """
+    token = f"[{tidal_id}]"
+    named = [(mtime, path) for path, mtime in files.items() if token in path.name]
+    aiffs = [item for item in named if item[1].suffix.lower() in AIFF_EXTENSIONS]
+    sources = [item for item in named if item[1].suffix.lower() not in AIFF_EXTENSIONS]
+    # tiddl writes .m4a for tracks Tidal has no lossless stream of; a .flac beside it wins.
+    sources = [item for item in sources if item[1].suffix.lower() == ".flac"] or sources
+    wanted = (aiffs or sources) if output_format == "aiff" else sources
+    return max(wanted)[1] if wanted else None
+
+
 def _find_downloaded_file(
     download_root: Path,
     before: dict[Path, float],
     stdout: str,
     tidal_id: str | int,
+    output_format: str = "flac",
 ) -> tuple[Path | None, bool]:
     """Locate the file written or matched by tiddl inside download_root.
 
@@ -1000,17 +1031,8 @@ def _find_downloaded_file(
             continue
 
     # Check if an existing file already carries the Tidal ID in its filename.
-    id_marker = str(tidal_id)
-    matching_existing = [
-        (mtime, path)
-        for path, mtime in after.items()
-        if id_marker in path.name
-    ]
-    if matching_existing:
-        matching_existing.sort(reverse=True)
-        return (matching_existing[0][1], True)
-
-    return (None, False)
+    existing = _existing_file_for_id(after, tidal_id, output_format)
+    return (existing, existing is not None)
 
 
 # One flat file per track, named so an earlier download of the same Tidal ID is recognised.
@@ -1040,15 +1062,24 @@ def download_with_tiddl(
     *,
     download_root: Path,
     timeout: int = 300,
+    output_format: str = "flac",
 ) -> tuple[Path, bool]:
     """Download a Tidal track via tiddl into download_root."""
-    tiddl_bin = find_tiddl()
-    if not tiddl_bin:
-        raise RuntimeError("tiddl binary was not found on PATH; install tiddl or set TIDDL_MUSIC_PY")
-
     root = Path(download_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     before = _snapshot_audio_files(root)
+
+    # An AIFF of this track made earlier is what an AIFF request wants. tiddl only knows about
+    # its own FLAC, which is removed once transcoded, so it would download the track again and
+    # the new transcode would replace an AIFF whose tags may have been edited since.
+    if output_format == "aiff":
+        existing = _existing_file_for_id(before, tidal_id, "aiff")
+        if existing is not None and existing.suffix.lower() in AIFF_EXTENSIONS:
+            return (existing, True)
+
+    tiddl_bin = find_tiddl()
+    if not tiddl_bin:
+        raise RuntimeError("tiddl binary was not found on PATH; install tiddl or set TIDDL_MUSIC_PY")
 
     tidal_url = f"https://tidal.com/track/{tidal_id}"
     cmd = tiddl_download_command(tiddl_bin, tidal_url, root)
@@ -1058,7 +1089,9 @@ def download_with_tiddl(
         msg = detail[-1] if detail else f"tiddl exited {completed.returncode}"
         raise RuntimeError(f"tiddl failed: {msg}")
 
-    found, existed = _find_downloaded_file(root, before, completed.stdout or "", tidal_id)
+    found, existed = _find_downloaded_file(
+        root, before, completed.stdout or "", tidal_id, output_format
+    )
     if found is None:
         raise RuntimeError(f"tiddl completed but no audio file was found in {root}")
     return (found, existed)
@@ -1112,12 +1145,21 @@ def _postprocess_result(
         return {"status": "error", "error": "downloaded file is outside download root"}
 
     if output_format == "aiff":
+        source_path = file_path
         try:
             file_path = transcode_to_aiff(file_path, download_root=root, timeout=min(timeout, 180))
             result["file"] = str(file_path)
             result["format"] = "aiff"
         except Exception as exc:
             return {"status": "error", "error": str(exc)}
+        # The FLAC this job fetched only to make the AIFF would sit beside it and import as a
+        # duplicate. A FLAC that was already there ("exists") was asked for in its own right
+        # earlier, and stays. source_path was checked above to be inside the download root.
+        if result.get("status") == "downloaded" and file_path != source_path:
+            try:
+                source_path.unlink()
+            except OSError as exc:
+                warnings.append(f"Could not remove the FLAC the AIFF was made from: {exc}")
     else:
         result["format"] = "flac"
 
@@ -1238,7 +1280,7 @@ def process_download(
 
     try:
         downloaded_path, existed = download_with_tiddl(
-            chosen["id"], download_root=download_root, timeout=timeout
+            chosen["id"], download_root=download_root, timeout=timeout, output_format=fmt
         )
     except subprocess.TimeoutExpired:
         return {"status": "error", "error": f"download timed out after {timeout}s"}

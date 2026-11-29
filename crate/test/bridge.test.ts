@@ -9,6 +9,7 @@ import {
   isInsecureEndpoint,
   retryJob,
   sanitizeFileName,
+  signedUrl,
   testBridge,
   waitForJob,
 } from '../src/spotify/bridge.ts';
@@ -196,4 +197,149 @@ test('retryJob, deleteJob, and testBridge backend readiness checks work', async 
   const goodHealth = await testBridge();
   assert.equal(goodHealth.ok, true);
   assert.equal(goodHealth.insecure, false);
+});
+
+function withBridge(
+  t,
+  { endpoint = 'https://bridge.example.ts.net:8446', token = 'tok-secret' } = {},
+) {
+  const prevFetch = globalThis.fetch;
+  const prevEndpoint = CONFIG.endpoint;
+  const prevToken = CONFIG.token;
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+    CONFIG.endpoint = prevEndpoint;
+    CONFIG.token = prevToken;
+  });
+  CONFIG.endpoint = endpoint;
+  CONFIG.token = token;
+}
+
+test('waitForJob gives up on lack of progress, not on total time', async (t) => {
+  withBridge(t);
+  const job = (status, updated) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ id: 'j1', status, updated }),
+  });
+  const quick = { pollIntervalMs: 5, timeoutMs: 5000 };
+
+  // Queued for longer than a running job may stall, then running, then done: every change of
+  // status restarts the clock, so the time in the queue is not held against the download.
+  let started = Date.now();
+  let seen = [];
+  globalThis.fetch = async () => {
+    const elapsed = Date.now() - started;
+    if (elapsed < 150) return job('queued', 1);
+    if (elapsed < 250) return job('running', 2);
+    return job('downloaded', 3);
+  };
+  const done = await waitForJob('j1', {
+    ...quick,
+    queuedTimeoutMs: 1000,
+    runningTimeoutMs: 200,
+    onUpdate: (update) => seen.push(update.status),
+  });
+  assert.equal(done.status, 'downloaded');
+  assert.deepEqual(seen, ['queued', 'running', 'downloaded']);
+
+  // A job that stays running with nothing changing is given up on, and the message says which.
+  globalThis.fetch = async () => job('running', 2);
+  await assert.rejects(
+    () => waitForJob('j1', { ...quick, queuedTimeoutMs: 1000, runningTimeoutMs: 60 }),
+    /still downloading after .* check the bridge/,
+  );
+  globalThis.fetch = async () => job('queued', 1);
+  await assert.rejects(
+    () => waitForJob('j1', { ...quick, queuedTimeoutMs: 60, runningTimeoutMs: 1000 }),
+    /still queued after/,
+  );
+
+  // A stamp that keeps moving counts as progress, up to the absolute cap and no further.
+  let tick = 0;
+  let polls = 0;
+  globalThis.fetch = async () => {
+    polls += 1;
+    return job('running', (tick += 1));
+  };
+  started = Date.now();
+  await assert.rejects(
+    () => waitForJob('j1', { pollIntervalMs: 5, timeoutMs: 200, runningTimeoutMs: 40 }),
+    /still not finished after/,
+  );
+  assert.ok(Date.now() - started >= 200, 'moving stamps outlast the stall allowance');
+  assert.ok(polls > 5);
+});
+
+test('a token left in settings is not sent to the local helper', async (t) => {
+  withBridge(t, { endpoint: '', token: 'left-over-from-a-remote-bridge' });
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push({ url, headers: init?.headers ?? {} });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, id: 'j1', status: 'downloaded', tiddl_available: true }),
+    };
+  };
+
+  await createJob('https://open.spotify.com/track/abc123');
+  await waitForJob('j1', { pollIntervalMs: 1 });
+  await retryJob('j1');
+  await deleteJob('j1');
+  assert.equal((await testBridge()).ok, true);
+  assert.equal(sent.length, 5);
+  for (const request of sent) {
+    assert.ok(request.url.startsWith('http://127.0.0.1:8787/'), request.url);
+    assert.equal('Authorization' in request.headers, false, request.url);
+  }
+
+  // A URL that was typed in keeps its token, over https, plain http on a private network, or a
+  // loopback tunnel to a bridge that asks for one.
+  for (const endpoint of [
+    'https://bridge.example.ts.net:8446',
+    'http://192.168.1.50:8787',
+    'http://127.0.0.1:9000',
+  ]) {
+    CONFIG.endpoint = endpoint;
+    sent.length = 0;
+    await createJob('https://open.spotify.com/track/abc123');
+    await testBridge();
+    await testBridge({ endpoint, token: 'typed-in-the-form' });
+    assert.deepEqual(
+      sent.map((request) => request.headers.Authorization),
+      [
+        'Bearer left-over-from-a-remote-bridge',
+        'Bearer left-over-from-a-remote-bridge',
+        'Bearer typed-in-the-form',
+      ],
+      endpoint,
+    );
+  }
+});
+
+test('signedUrl accepts only absolute http and https links', () => {
+  const ok = 'https://bridge.example.ts.net:8446/files/abc?e=1&t=sig';
+  assert.equal(signedUrl({ download_url: ok }), ok);
+  assert.equal(
+    signedUrl({ download_url: 'http://192.168.1.50:8787/files/abc' }),
+    'http://192.168.1.50:8787/files/abc',
+  );
+  for (const bad of [
+    null,
+    undefined,
+    '',
+    42,
+    { href: ok },
+    '/files/abc?e=1&t=sig',
+    'files/abc',
+    '//evil.example/files/abc',
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'spotify:track:abc',
+  ]) {
+    assert.equal(signedUrl({ download_url: bad }), null, String(bad));
+  }
+  assert.equal(signedUrl({}), null);
 });

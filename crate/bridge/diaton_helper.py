@@ -241,7 +241,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_disk_gb=0,
         file_ttl_hours=0,
     )
-    server, app = bridge.create_server(config, host="127.0.0.1")
+    try:
+        server, app = bridge.create_server(config, host="127.0.0.1")
+    except OSError as error:
+        if not bridge.port_in_use(error):
+            raise
+        print(
+            f"diaton-helper: port {args.port} is already in use; another helper is probably running "
+            "(`diaton-helper status` shows it).",
+            file=sys.stderr,
+        )
+        return 1
     print(f"diaton-helper {bridge.HELPER_VERSION} on http://127.0.0.1:{args.port}, saving to {music_dir}", flush=True)
     try:
         server.serve_forever()

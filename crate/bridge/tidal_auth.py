@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -87,35 +88,51 @@ class LoginRunner:
             )
             url = self._read_url(proc)
             if not url:
+                # Nothing usable came out in time. The child must not outlive this request: it
+                # would hold the pipe, and a later sign-in would start a second one beside it.
+                proc.kill()
+                proc.wait()
                 if self._is_signed_in():
                     return {"status": "signed_in"}
-                proc.kill()
                 return {"status": "error", "error": "tiddl did not print a sign-in link"}
 
             self._proc, self._url = proc, url
-            # Keep draining output so tiddl never blocks on a full pipe while it polls Tidal.
-            threading.Thread(target=self._drain, args=(proc,), daemon=True).start()
             return {"status": "pending", "url": url}
 
     @staticmethod
     def _read_url(proc: subprocess.Popen[str]) -> str | None:
+        """The sign-in link from tiddl's output, or None once it exits or the deadline passes.
+
+        A read on the pipe blocks for as long as tiddl prints nothing, so a deadline checked
+        between reads never fires. A helper thread does the reading and this one waits on a queue,
+        which can time out. After the link is found the same thread keeps draining the output, so
+        tiddl never blocks on a full pipe while it polls Tidal.
+        """
+        lines: queue.Queue[str | None] = queue.Queue()
+        done = threading.Event()
+        threading.Thread(target=LoginRunner._pump, args=(proc, lines, done), daemon=True).start()
+
         deadline = time.monotonic() + LOGIN_URL_TIMEOUT_S
-        assert proc.stdout is not None
-        while time.monotonic() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                if proc.poll() is not None:
+        try:
+            while True:
+                line = lines.get(timeout=max(0.0, deadline - time.monotonic()))
+                if line is None:
                     return None
-                continue
-            url = parse_login_url(line)
-            if url:
-                return url
-        return None
+                url = parse_login_url(line)
+                if url:
+                    return url
+        except queue.Empty:
+            return None
+        finally:
+            done.set()
 
     @staticmethod
-    def _drain(proc: subprocess.Popen[str]) -> None:
-        if proc.stdout is None:
-            return
-        for _ in proc.stdout:
-            pass
+    def _pump(
+        proc: subprocess.Popen[str], lines: queue.Queue[str | None], done: threading.Event
+    ) -> None:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                if not done.is_set():
+                    lines.put(line)
+        lines.put(None)
         proc.wait()

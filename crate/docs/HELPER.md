@@ -83,7 +83,12 @@ To update: `uv tool upgrade diaton-helper`. To remove: `diaton-helper autostart 
 | ffmpeg for AIFF: not done         | Install ffmpeg, or switch the format to FLAC.                                                                        |
 
 On macOS the helper's log is in `~/Library/Application Support/Diaton Helper/helper.log`. On Linux,
-`journalctl --user -u diaton-helper`.
+`journalctl --user -u diaton-helper`. The log has a line for each download, each change and each
+error, not for the status checks Diaton makes every two seconds. The macOS file is written by
+launchd and is not rotated; it is safe to delete.
+
+Only one helper can run on a port. Starting a second one (`diaton-helper run` while autostart is
+on, say) prints `port 8787 is already in use` and exits, and the running one is not disturbed.
 
 ## Security
 

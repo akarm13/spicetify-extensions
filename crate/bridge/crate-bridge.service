@@ -9,7 +9,9 @@ User=crate-bridge
 Group=crate-bridge
 WorkingDirectory=/opt/crate
 EnvironmentFile=/etc/crate-bridge.env
-ExecStart=/usr/bin/python3 /opt/crate/bridge.py
+# The virtualenv's own python: tiddl needs Python 3.13, which the system python3 often is not, and
+# the bridge looks for tiddl next to the interpreter it runs under (/opt/crate/venv/bin/tiddl).
+ExecStart=/opt/crate/venv/bin/python /opt/crate/bridge.py
 Restart=on-failure
 RestartSec=5
 

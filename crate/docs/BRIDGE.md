@@ -38,15 +38,18 @@ docker build -t crate-bridge .
 
 # 1. Authenticate tiddl once (persisted under /data/tiddl)
 mkdir -p ./data/downloads ./data/tiddl
-docker run --rm -it -v "$PWD/data:/data" -e HOME=/data/tiddl --entrypoint tiddl crate-bridge auth login
+docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD/data:/data" -e HOME=/data/tiddl \
+  --entrypoint tiddl crate-bridge auth login
 
 # 2. Generate a shared secret and start the bridge bound to localhost
 TOKEN=$(openssl rand -hex 32)
 echo "Diaton token: $TOKEN"
 
 docker run -d --name crate-bridge --restart unless-stopped \
+  --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:8787:8787 \
   -v "$PWD/data:/data" \
+  -e HOME=/data/tiddl \
   -e TIDDL_TOKEN="$TOKEN" \
   -e TIDDL_PUBLIC_URL="https://your-host.tailnet.ts.net:8446" \
   -e CRATE_BRIDGE_MAX_GB=20 \
@@ -54,37 +57,58 @@ docker run -d --name crate-bridge --restart unless-stopped \
   crate-bridge
 ```
 
+`--user "$(id -u):$(id -g)"` is what makes the bind mount work on Linux. `./data` belongs to you,
+while the image's own `crate` user is a system account with a different uid, so without it the
+bridge cannot write to `/data` and stops at start with `sqlite3.OperationalError: unable to open
+database file`. Running as your uid also leaves the downloaded files owned by you. The image needs
+nothing else from its built-in user: the code and tiddl are readable by anyone, and everything it
+writes goes under `/data`. If you would rather keep the built-in user, give it the folder instead:
+
+```sh
+sudo chown -R "$(docker run --rm --entrypoint id crate-bridge -u)" ./data
+```
+
 ## Option B: systemd setup (Linux host)
 
 Run the bridge under a dedicated unprivileged user (`crate-bridge`) with systemd sandboxing:
 
 ```sh
-# 1. Create service user and directories
+# 1. Create service user and directories, and copy the bridge's three modules
 sudo useradd --system --home-dir /var/lib/crate-bridge --create-home --shell /usr/sbin/nologin crate-bridge
 sudo mkdir -p /opt/crate /var/lib/crate-bridge/downloads
-sudo cp bridge/bridge.py bridge/matcher.py /opt/crate/
+sudo cp bridge/bridge.py bridge/matcher.py bridge/tidal_auth.py /opt/crate/
 sudo chown -R crate-bridge:crate-bridge /var/lib/crate-bridge
 
-# 2. Install runtime tools (tiddl, mutagen, ffmpeg) and sign in to Tidal as crate-bridge
+# 2. Install runtime tools (tiddl, mutagen, ffmpeg) into a virtualenv the unit runs from
 sudo apt-get install -y ffmpeg
-sudo -u crate-bridge pip install --user "tiddl>=3.4,<4" "mutagen>=1.47"   # needs Python 3.13+
-sudo -u crate-bridge tiddl auth login
+python3.13 --version   # tiddl 3 needs Python 3.13 or newer; install it first if this fails
+sudo python3.13 -m venv /opt/crate/venv
+sudo /opt/crate/venv/bin/pip install "tiddl>=3.4,<4" "mutagen>=1.47"
 
-# 3. Generate the shared secret and write /etc/crate-bridge.env
+# 3. Sign in to Tidal as crate-bridge (the session lands in /var/lib/crate-bridge/.tiddl)
+sudo -H -u crate-bridge /opt/crate/venv/bin/tiddl auth login
+
+# 4. Generate the shared secret and write /etc/crate-bridge.env
 TOKEN=$(openssl rand -hex 32)
 sed "s/replace-me/$TOKEN/" bridge/crate-bridge.env.example | sudo tee /etc/crate-bridge.env > /dev/null
 sudo chmod 600 /etc/crate-bridge.env
 echo "Diaton token: $TOKEN"   # paste into Diaton settings
 
-# 4. Install and start the hardened systemd unit
+# 5. Install and start the hardened systemd unit
 sudo cp bridge/crate-bridge.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now crate-bridge
 sudo systemctl status crate-bridge --no-pager
 
-# 5. Smoke test locally
+# 6. Smoke test locally: tiddl_available and tidal_signed_in should both be true
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/health
 ```
+
+The unit starts the bridge with `/opt/crate/venv/bin/python`, not the system `python3`. That is
+what lets it find tiddl: the bridge looks next to its own interpreter first, then on `PATH`, and a
+service's `PATH` does not include `~/.local/bin`, where `pip install --user` would have put it. If
+your distribution has no Python 3.13 package, create the virtualenv with whichever 3.13 you
+install, as long as the `crate-bridge` user can read it (not one under another user's home).
 
 > If you already maintain an external `music.py` downloader script, set `TIDDL_MUSIC_PY=/path/to/music.py`
 > in `/etc/crate-bridge.env`. When unset, `bridge.py` uses the bundled `matcher.py`.
@@ -162,7 +186,7 @@ In local mode (`diaton-helper run`) there is no token: requests must have a loop
 }
 ```
 
-- `format` accepts `"flac"` (default) or `"aiff"` (CDJ-safe 16-bit/44.1 kHz PCM with ID3v2 tags and preserved artwork).
+- `format` accepts `"flac"` (default) or `"aiff"` (CDJ-safe 16-bit/44.1 kHz PCM with ID3v2.3 tags and preserved artwork). The FLAC a job downloads only to make an AIFF is removed afterwards; a FLAC that was already there is kept.
 - Matching runs **ISRC first** when provided, falling back to normalized artist + title + duration scoring.
 - If the matched file's duration differs from `metadata.duration_ms` by more than 5 seconds, `warnings` and `duration_drift_s` flag the potential Radio Edit / Extended Mix mismatch.
 - When `mutagen` is installed, the bridge tags `BPM`/`TBPM`, `INITIALKEY`/`TKEY`, `COMMENT` (Camelot + key + energy), and `ISRC`/`TSRC` without stripping embedded cover art. A job that ends as `exists` fills only the tags that are empty, so edits made to the file since are kept.
@@ -170,6 +194,8 @@ In local mode (`diaton-helper run`) there is no token: requests must have a loop
 ## Security & persistence notes
 
 - Bearer tokens are verified in constant time (`hmac.compare_digest`).
+- The access log leaves out successful polls (`GET /health`, `/jobs`, `/jobs/:id`), which the extension sends every two seconds. Errors, file downloads, `POST`, `DELETE` and job lifecycle lines are logged.
+- Only one bridge can hold a port. A second one started on the same port exits with a message, before it opens the job database.
 - Signed file links (`?e=<unix_expiry>&t=<hmac>`) use a domain-separated key derived from `TIDDL_TOKEN` (`HMAC-SHA256(token, "crate-bridge-file-v1")`) and are scrubbed from HTTP access logs.
 - Every file read and delete is resolved and verified to stay strictly beneath `TIDDL_DOWNLOAD_ROOT`.
 - Job records persist in SQLite (`CRATE_BRIDGE_DB`, WAL mode), so restarts preserve signed links and automatically re-queue interrupted jobs.
