@@ -1100,6 +1100,18 @@ class TestHelperAutostart(unittest.TestCase):
         self.assertIn("<string>/Users/me/Music/My Diaton</string>", plist)
         self.assertIn("<key>RunAtLoad</key>", plist)
 
+    def test_login_agents_can_find_homebrew_tools(self) -> None:
+        # A login agent's default PATH hides /opt/homebrew/bin, so ffmpeg (AIFF) looked missing.
+        path = diaton_helper.service_path("/Users/me/.local/bin:/usr/bin")
+        self.assertEqual(path.split(":")[0], "/Users/me/.local/bin")
+        self.assertIn("/opt/homebrew/bin", path.split(":"))
+        self.assertEqual(path.split(":").count("/usr/bin"), 1)
+        plist = diaton_helper.launchd_plist(self.COMMAND, Path("/tmp/h.log"), path_env="/opt/homebrew/bin:/usr/bin")
+        self.assertIn("<key>PATH</key>", plist)
+        self.assertIn("<string>/opt/homebrew/bin:/usr/bin</string>", plist)
+        unit = diaton_helper.systemd_unit(self.COMMAND, path_env="/usr/local/bin:/usr/bin")
+        self.assertIn("Environment=PATH=/usr/local/bin:/usr/bin", unit)
+
     def test_systemd_unit_quotes_paths_with_spaces(self) -> None:
         unit = diaton_helper.systemd_unit(self.COMMAND)
         self.assertIn('"/Users/me/Music/My Diaton"', unit)

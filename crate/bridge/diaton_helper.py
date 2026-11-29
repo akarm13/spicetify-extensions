@@ -57,9 +57,23 @@ def helper_command(music_dir: Path, port: int) -> list[str]:
 
 # Autostart files, kept as pure functions so they can be tested on any platform.
 
+# Login agents start with a bare PATH (/usr/bin:/bin on macOS), which hides Homebrew's ffmpeg and
+# makes AIFF look unavailable. The agent gets the PATH of the shell that ran setup, plus the usual
+# install locations.
+EXTRA_PATHS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin")
 
-def launchd_plist(command: list[str], log_path: Path) -> str:
+
+def service_path(current: str | None = None) -> str:
+    parts = [p for p in (current if current is not None else os.environ.get("PATH", "")).split(os.pathsep) if p]
+    for extra in EXTRA_PATHS:
+        if extra not in parts:
+            parts.append(extra)
+    return os.pathsep.join(dict.fromkeys(parts))
+
+
+def launchd_plist(command: list[str], log_path: Path, path_env: str | None = None) -> str:
     args = "\n".join(f"    <string>{_xml(arg)}</string>" for arg in command)
+    path_env = service_path() if path_env is None else path_env
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -70,6 +84,11 @@ def launchd_plist(command: list[str], log_path: Path) -> str:
   <array>
 {args}
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{_xml(path_env)}</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -83,13 +102,15 @@ def launchd_plist(command: list[str], log_path: Path) -> str:
 """
 
 
-def systemd_unit(command: list[str]) -> str:
+def systemd_unit(command: list[str], path_env: str | None = None) -> str:
     exec_start = " ".join(_systemd_quote(arg) for arg in command)
+    path_env = service_path() if path_env is None else path_env
     return f"""[Unit]
 Description=Diaton helper (lossless downloads for the Diaton Spicetify extension)
 After=network-online.target
 
 [Service]
+Environment={_systemd_quote("PATH=" + path_env)}
 ExecStart={exec_start}
 Restart=on-failure
 RestartSec=5
