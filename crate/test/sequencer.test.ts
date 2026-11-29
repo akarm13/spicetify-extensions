@@ -8,7 +8,13 @@ import {
   sequenceTracks,
   toCandidate,
 } from '../src/setbuilder/sequencer.ts';
-import { exportCSV, exportM3U8, exportRekordboxXML } from '../src/setbuilder/export.ts';
+import {
+  countLinked,
+  exportCSV,
+  exportM3U8,
+  exportRekordboxXML,
+  rekordboxLocation,
+} from '../src/setbuilder/export.ts';
 
 const track = (code, tempo, name, energy = 50, extra = {}) => ({
   uri: `spotify:track:${name}`,
@@ -240,7 +246,7 @@ test('exportM3U8, exportCSV, and exportRekordboxXML produce valid, properly esca
   // RFC-4180 CSV
   const csv = exportCSV(sample);
   const csvLines = csv.split('\n');
-  assert.equal(csvLines[0], 'Position,Title,Artist,Key,Camelot,BPM,Energy,URI');
+  assert.equal(csvLines[0], '\uFEFFPosition,Title,Artist,Key,Camelot,BPM,Energy,URI');
   assert.equal(
     csvLines[1],
     '1,"Intro, ""Live"" & Extended",DJ <Alpha>,Am,8A,124,65,spotify:track:t1',
@@ -267,4 +273,70 @@ test('exportM3U8, exportCSV, and exportRekordboxXML produce valid, properly esca
   );
   assert.ok(xml.includes('<TRACK Key="1"/>'));
   assert.ok(xml.includes('<TRACK Key="2"/>'));
+});
+
+test('exports point at downloaded files, and never hand Rekordbox a Spotify URI', () => {
+  const set = [
+    { uri: 'spotify:track:aaa', id: 'aaa', title: 'One', artist: 'A', camelot: '8A', tempo: 124 },
+    { uri: 'spotify:track:bbb', id: 'bbb', title: 'Two', artist: 'B', camelot: '9A', tempo: 126 },
+  ];
+  const locations = new Map([['aaa', '/Users/dj/Music/Diaton/A - One [1] & more.flac']]);
+
+  assert.equal(countLinked(set, locations), 1);
+  assert.equal(countLinked(set, undefined), 0);
+
+  const xml = exportRekordboxXML(set, { locations });
+  assert.ok(
+    xml.includes(
+      'Location="file://localhost/Users/dj/Music/Diaton/A%20-%20One%20%5B1%5D%20%26%20more.flac"',
+    ),
+  );
+  assert.equal(xml.match(/Location=/g).length, 1, 'no Location for a track with no file');
+  assert.ok(!xml.includes('spotify:track:'));
+  // Still a complete collection and playlist: the second track keeps its name, key and BPM.
+  assert.ok(xml.includes('Name="Two" Artist="B" AverageBpm="126.00" Tonality="Em"'));
+  assert.ok(xml.includes('<TRACK Key="2"/>'));
+
+  assert.equal(
+    rekordboxLocation('C:\\Users\\dj\\Music\\a b.aiff'),
+    'file://localhost/C:/Users/dj/Music/a%20b.aiff',
+  );
+  assert.equal(rekordboxLocation(''), '');
+
+  // M3U8: the file where there is one, the Spotify URI where there is not.
+  const lines = exportM3U8(set, { locations }).split('\n');
+  assert.ok(lines.includes('/Users/dj/Music/Diaton/A - One [1] & more.flac'));
+  assert.ok(!lines.includes('spotify:track:aaa'));
+  assert.ok(lines.includes('spotify:track:bbb'));
+});
+
+test('CSV cells cannot run as formulas, and control characters never reach an export', () => {
+  const hostile = [
+    {
+      uri: 'spotify:track:x1',
+      title: '=HYPERLINK("http://evil.example","click")',
+      artist: '+44',
+      camelot: '8A',
+      tempo: 124,
+      energy: 70,
+    },
+    { uri: 'spotify:track:x2', title: '-1', artist: '@home', camelot: '9A', tempo: 126 },
+    { uri: 'spotify:track:x3', title: 'Bad\u0000Tag\u0008\tTitle', artist: 'C', tempo: 120 },
+  ];
+
+  const rows = exportCSV(hostile).split('\n');
+  assert.equal(
+    rows[1],
+    `1,"'=HYPERLINK(""http://evil.example"",""click"")",'+44,Am,8A,124,70,spotify:track:x1`,
+  );
+  assert.equal(rows[2], "2,'-1,'@home,Em,9A,126,,spotify:track:x2");
+  // Numbers Diaton writes itself are left as numbers.
+  assert.ok(rows[1].includes(',124,70,'));
+
+  const xml = exportRekordboxXML(hostile);
+  // eslint-disable-next-line no-control-regex
+  assert.ok(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(xml), 'XML 1.0 forbids these');
+  assert.ok(xml.includes('Name="Bad Tag Title"'));
+  // eslint-disable-next-line no-control-regex
+  assert.ok(!/[\u0000\u0008\t]/.test(exportM3U8(hostile)));
 });

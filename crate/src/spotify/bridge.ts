@@ -351,10 +351,11 @@ export function fileNameFor(job) {
 }
 
 /** Recent jobs, newest first, for the downloads list in settings. */
-export async function listJobs({ signal }: any = {}) {
+export async function listJobs({ signal, limit }: any = {}) {
   const { signal: reqSignal, cleanup } = buildRequestSignal(signal, REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(`${helperEndpoint()}/`, {
+    const query = limit ? `jobs?limit=${encodeURIComponent(limit)}` : '';
+    const response = await fetch(`${helperEndpoint()}/${query}`, {
       headers: headers(),
       signal: reqSignal,
     });
@@ -364,6 +365,33 @@ export async function listJobs({ signal }: any = {}) {
   } finally {
     cleanup();
   }
+}
+
+const FINISHED_STATUSES = new Set(['downloaded', 'exists']);
+
+/**
+ * Where the local helper saved each downloaded track, as `track id -> absolute path`, for exports
+ * that can point at real files. Empty with a remote bridge (its paths are on another machine) and
+ * whenever the helper cannot be reached: an export still works without it, it just links nothing.
+ */
+export async function downloadedFilesByTrack({ signal }: any = {}) {
+  const files = new Map<string, string>();
+  if (!isLocalHelper()) return files;
+
+  let jobs = [];
+  try {
+    jobs = await listJobs({ signal, limit: 1000 });
+  } catch {
+    return files;
+  }
+
+  // Newest first, so the first file seen for a track is the latest download of it.
+  for (const job of jobs) {
+    if (!job?.saved_locally || !job.file || !FINISHED_STATUSES.has(job.status)) continue;
+    const id = /\/track\/([A-Za-z0-9]+)/.exec(String(job.url || ''))?.[1];
+    if (id && !files.has(id)) files.set(id, String(job.file));
+  }
+  return files;
 }
 
 /**

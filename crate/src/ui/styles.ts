@@ -1067,6 +1067,19 @@ export function featureCss() {
     gap: var(--crate-s1);
     flex: 0 0 auto;
   }
+  .crate-drawer__leftout {
+    padding: var(--crate-s2) var(--crate-s3);
+    color: var(--crate-muted);
+    font-size: var(--crate-fs-label);
+    line-height: 1.5;
+  }
+  .crate-drawer__leftout-summary {
+    cursor: pointer;
+  }
+  .crate-drawer__leftout-list {
+    margin: var(--crate-s1) 0 0;
+    padding-left: var(--crate-s4);
+  }
   .crate-drawer__empty {
     padding: var(--crate-s6) var(--crate-s3);
     text-align: center;

@@ -7,10 +7,46 @@
 import { camelotFromKey, keyFromCamelot, keyName, normalizeCamelot } from '../music/theory.ts';
 import { VERSION } from '../version.ts';
 
+// Control characters are illegal in XML 1.0 and break a line-based format, and a title can carry
+// one (a stray tab, a NUL from bad tagging), so every field loses them before it is written.
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]+/g;
+
 function cleanSingleLine(value) {
   return String(value ?? '')
-    .replace(/[\r\n]+/g, ' ')
+    .replace(CONTROL_CHARS, ' ')
     .trim();
+}
+
+/** The downloaded file for a track, when the caller knows one. Keyed by track id or URI. */
+function localPathFor(track, locations) {
+  if (!locations || typeof locations.get !== 'function') return '';
+  const uri = String(track?.uri || '');
+  const id = track?.id || uri.split(':')[2] || '';
+  return cleanSingleLine(locations.get(id) || locations.get(uri) || '');
+}
+
+/**
+ * A path as Rekordbox writes `Location`: `file://localhost/` and the path, percent-encoded one
+ * segment at a time. `C:\\Music\\a b.flac` becomes `file://localhost/C:/Music/a%20b.flac`.
+ */
+export function rekordboxLocation(path) {
+  const normalised = String(path ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '');
+  if (!normalised) return '';
+  const encoded = normalised
+    .split('/')
+    .map((segment, index) =>
+      // A Windows drive letter keeps its colon.
+      index === 0 && /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment),
+    )
+    .join('/');
+  return `file://localhost/${encoded}`;
+}
+
+/** How many of `tracks` have a downloaded file in `locations`. */
+export function countLinked(tracks, locations) {
+  return (tracks ?? []).filter((track) => localPathFor(track, locations)).length;
 }
 
 function resolveFields(track) {
@@ -49,8 +85,12 @@ function resolveFields(track) {
 
 /**
  * Extended M3U8 playlist with `#PLAYLIST`, Camelot/BPM comments, and `#EXTINF` artist - title.
+ *
+ * A track with a downloaded file in `locations` is written as that file's path, which is what a
+ * player or DJ tool can open. The rest keep their Spotify URI: few programs resolve it, but it is
+ * the only address the track has.
  */
-export function exportM3U8(tracks, { title }: any = {}) {
+export function exportM3U8(tracks, { title, locations }: any = {}) {
   const lines = ['#EXTM3U'];
   const cleanTitle = cleanSingleLine(title);
   if (cleanTitle) lines.push(`#PLAYLIST:${cleanTitle}`);
@@ -64,14 +104,20 @@ export function exportM3U8(tracks, { title }: any = {}) {
 
     const display = f.artist ? `${f.artist} - ${f.title}` : f.title;
     lines.push(`#EXTINF:${f.durationSec},${display}`);
-    lines.push(f.uri);
+    lines.push(localPathFor(track, locations) || f.uri);
   }
 
   return lines.join('\n');
 }
 
+// A spreadsheet runs a cell that starts with one of these as a formula, so a track called
+// "=HYPERLINK(...)" would execute and "+44" would show as an error. A leading apostrophe makes
+// Excel, Numbers and Sheets read the cell as text. Numbers this module writes itself are exempt.
+const FORMULA_LEAD = /^[=+\-@]/;
+
 function escapeCsv(value) {
-  const str = String(value ?? '');
+  let str = String(value ?? '');
+  if (typeof value !== 'number' && FORMULA_LEAD.test(str)) str = `'${str}`;
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -80,6 +126,9 @@ function escapeCsv(value) {
 
 /**
  * RFC-4180 escaped CSV: Position, Title, Artist, Key, Camelot, BPM, Energy, URI.
+ *
+ * Starts with a UTF-8 byte order mark. Without it Excel reads the file in the system code page and
+ * `F♯m`, or any title outside ASCII, comes out as mojibake.
  */
 export function exportCSV(tracks) {
   const rows = ['Position,Title,Artist,Key,Camelot,BPM,Energy,URI'];
@@ -99,7 +148,7 @@ export function exportCSV(tracks) {
     rows.push(cols.map(escapeCsv).join(','));
   });
 
-  return rows.join('\n');
+  return `\uFEFF${rows.join('\n')}`;
 }
 
 function escapeXml(value) {
@@ -119,8 +168,12 @@ function rekordboxTonality(writtenKey, camelot) {
 /**
  * Valid Pioneer Rekordbox `DJ_PLAYLISTS` XML with `COLLECTION` tracks (`Tonality`, `AverageBpm`,
  * `Name`, `Artist`) and an ordered `PLAYLISTS` node.
+ *
+ * `Location` is written only for a track with a downloaded file in `locations`, as a `file://` URL.
+ * Rekordbox loads audio from disk, so a Spotify URI there is not an address it can use; a track
+ * without a file is listed with its name, key and BPM and no `Location` at all.
  */
-export function exportRekordboxXML(tracks, { playlistName = 'Diaton Set' }: any = {}) {
+export function exportRekordboxXML(tracks, { playlistName = 'Diaton Set', locations }: any = {}) {
   const list = Array.isArray(tracks) ? tracks : [];
   const safePlaylistName = escapeXml(cleanSingleLine(playlistName) || 'Diaton Set');
 
@@ -140,7 +193,8 @@ export function exportRekordboxXML(tracks, { playlistName = 'Diaton Set' }: any 
     ];
     if (f.durationSec > 0) attrs.push(`TotalTime="${f.durationSec}"`);
     if (f.camelot) attrs.push(`Comments="${escapeXml(f.camelot)}"`);
-    if (f.uri) attrs.push(`Location="${escapeXml(f.uri)}"`);
+    const location = rekordboxLocation(localPathFor(track, locations));
+    if (location) attrs.push(`Location="${escapeXml(location)}"`);
 
     trackLines.push(`    <TRACK ${attrs.join(' ')}/>`);
     playlistRefs.push(`        <TRACK Key="${id}"/>`);

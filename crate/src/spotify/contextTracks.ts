@@ -8,7 +8,7 @@
  */
 
 import { getTrackInfoBatch } from './metadata.ts';
-import { onCacheCleared, trackDb } from '../data/trackCache.ts';
+import { hasActiveNegativeMiss, onCacheCleared, trackDb } from '../data/trackCache.ts';
 
 const CHUNK = 100;
 const PAGE_SIZE = 200;
@@ -182,18 +182,18 @@ function fromDom() {
 }
 
 /**
- * Everything on the current page, enriched with key/tempo. Results are cached per pathname so
- * reopening the set builder is instant; the metadata itself is cached by the track store.
+ * Everything on the current page, each track carrying its key/tempo record as `info`, or `null`
+ * when Spotify has none. Every track is returned, analysed or not, so a caller can say how many it
+ * had to leave out. Results are cached per pathname so reopening the set builder is instant.
+ *
+ * The records are held on the tracks themselves, not read back from `trackDb`: that cache is a
+ * bounded LRU, and on a list longer than it holds the first tracks would be evicted, and silently
+ * dropped, while the last ones were still loading.
  */
 export async function loadContextTracks({ onProgress, signal }: any = {}) {
   throwIfAborted(signal);
   const pathname = Spicetify.Platform.History.location.pathname;
-  if (
-    cache?.key === pathname &&
-    (cache.tracks.length === 0 || cache.tracks.some((t) => trackDb[t.id]))
-  ) {
-    return cache.tracks;
-  }
+  if (cache?.key === pathname) return cache.tracks;
 
   let tracks = [];
   try {
@@ -210,14 +210,24 @@ export async function loadContextTracks({ onProgress, signal }: any = {}) {
   const seen = new Set();
   tracks = tracks.filter((track) => (seen.has(track.uri) ? false : seen.add(track.uri)));
 
-  const missing = tracks.map((track) => track.id).filter((id) => !trackDb[id]);
+  const infoById = new Map();
+  for (const track of tracks) {
+    const info = trackDb[track.id];
+    if (info) infoById.set(track.id, info);
+  }
+
+  const missing = tracks.map((track) => track.id).filter((id) => !infoById.has(id));
   let hadBatchError = false;
 
   for (let i = 0; i < missing.length; i += CHUNK) {
     throwIfAborted(signal);
     onProgress?.({ done: i, total: missing.length });
+    const chunk = missing.slice(i, i + CHUNK);
     try {
-      await getTrackInfoBatch(missing.slice(i, i + CHUNK), { signal });
+      const infos = await getTrackInfoBatch(chunk, { signal });
+      chunk.forEach((id, index) => {
+        if (infos[index]) infoById.set(id, infos[index]);
+      });
     } catch (error) {
       if (error?.name === 'AbortError' || signal?.aborted) throw error;
       hadBatchError = true;
@@ -227,8 +237,12 @@ export async function loadContextTracks({ onProgress, signal }: any = {}) {
   throwIfAborted(signal);
   onProgress?.({ done: missing.length, total: missing.length });
 
-  const enriched = tracks.filter((track) => trackDb[track.id]);
-  if (!hadBatchError && enriched.length > 0) {
+  const enriched = tracks.map((track) => ({ ...track, info: infoById.get(track.id) ?? null }));
+
+  // A track with no record and no "Spotify has nothing" marker is one whose request failed. Caching
+  // the list then would keep it missing until the page changes, so only a settled list is kept.
+  const settled = enriched.every((track) => track.info || hasActiveNegativeMiss(track.id));
+  if (!hadBatchError && settled && infoById.size > 0) {
     cache = { key: pathname, tracks: enriched };
   }
   return enriched;

@@ -134,28 +134,41 @@ export function decodeAudioAttributes(buf) {
   return out;
 }
 
-/** Fetch the trait for a batch of track ids. Never throws: a fallback that breaks the batch is worse. */
-export async function getAudioAttributes(ids, { signal }: any = {}) {
-  if (!ids?.length) return [];
-  const out = [];
+/**
+ * Fetch the trait for a batch of track ids. Never throws: a fallback that breaks the batch is worse.
+ * `failedIds` holds the ids whose request failed, as opposed to ids Spotify has no trait for.
+ */
+export async function getAudioAttributesDetailed(ids, { signal }: any = {}) {
+  const entries = [];
+  const failedIds = new Set<string>();
+  if (!ids?.length) return { entries, failedIds };
 
   for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
-    if (signal?.aborted) break;
     const chunk = ids.slice(i, i + CHUNK_SIZE);
+    if (signal?.aborted) {
+      for (const id of chunk) failedIds.add(id);
+      continue;
+    }
     try {
       const buf = await getExtendedMetadata(
         chunk.map((id) => `spotify:track:${id}`),
         AUDIO_ATTRIBUTES_V2,
         { signal },
       );
-      out.push(...decodeAudioAttributes(buf));
+      entries.push(...decodeAudioAttributes(buf));
     } catch (error) {
-      if (error?.name === 'AbortError') break;
-      console.warn('Diaton: audio attributes fallback failed', error);
+      for (const id of chunk) failedIds.add(id);
+      if (error?.name !== 'AbortError') {
+        console.warn('Diaton: audio attributes fallback failed', error);
+      }
     }
   }
 
-  return out;
+  return { entries, failedIds };
+}
+
+export async function getAudioAttributes(ids, { signal }: any = {}) {
+  return (await getAudioAttributesDetailed(ids, { signal })).entries;
 }
 
 /** Lazy on-demand single-track check against `AUDIO_ATTRIBUTES_V2` (for popover source comparison). */

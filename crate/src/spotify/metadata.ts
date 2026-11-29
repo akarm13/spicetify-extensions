@@ -9,6 +9,8 @@
  * - Coalesces concurrent in-flight requests per track ID across tracklist, Now Playing, and
  *   set builder.
  * - Stores v3 cache records with source provenance and 24-hour negative-miss TTL.
+ * - Tells "Spotify has no analysis" from "the request failed": only the first is cached as a miss,
+ *   and a record resolved while a source was unreachable is marked partial and fetched again.
  */
 
 import { decodeExtendedMetadataResponse } from './decoders.ts';
@@ -29,7 +31,7 @@ import {
   parseRetryAfter,
 } from './client.ts';
 import { EXTENSION_KIND } from './protobuf.ts';
-import { fetchAudioAttributesSingle, getAudioAttributes } from './audioAttributes.ts';
+import { fetchAudioAttributesSingle, getAudioAttributesDetailed } from './audioAttributes.ts';
 
 export { fetchAudioAttributesSingle };
 
@@ -37,6 +39,10 @@ const CHUNK_SIZE = 100;
 const AUDIO_FEATURES_TIMEOUT_MS = 15_000;
 const RATE_LIMIT_DEFAULT_MS = 5 * 60 * 1000;
 const RATE_LIMIT_MIN_MS = 60 * 1000;
+// A 401 is a token that expired mid-request; the client renews it within seconds.
+const AUTH_RETRY_MS = 60 * 1000;
+// How long a partial record is trusted before the missing source is asked again.
+export const PARTIAL_RETRY_MS = 10 * 60 * 1000;
 const CIRCUIT_TRIP_STATUSES = new Set([401, 403, 404, 429]);
 
 let audioFeaturesBlockedUntil = 0;
@@ -57,8 +63,17 @@ function tripAudioFeaturesCircuit(status, retryAfterMs) {
     audioFeaturesBlockedUntil = Math.max(audioFeaturesBlockedUntil, Date.now() + cooldown);
     return;
   }
-  // 401/403/404 on audio-features indicates client-level deprecation/block; hold open for session.
+  if (status === 401) {
+    audioFeaturesBlockedUntil = Math.max(audioFeaturesBlockedUntil, Date.now() + AUTH_RETRY_MS);
+    return;
+  }
+  // 403/404 on audio-features indicates client-level deprecation/block; hold open for session.
   audioFeaturesBlockedUntil = Number.POSITIVE_INFINITY;
+}
+
+/** The endpoint is gone for this session, so waiting for it would never end. */
+function isAudioFeaturesGone() {
+  return audioFeaturesBlockedUntil === Number.POSITIVE_INFINITY;
 }
 
 const chunkArray = (array, size) => {
@@ -141,8 +156,13 @@ async function authorizedGet(url, { signal }: any = {}) {
   }
 }
 
+/**
+ * One chunk of audio-features. `answered` is false when the endpoint could not be asked or did not
+ * reply, which is not the same as replying that it has nothing: the caller must not cache that.
+ */
 async function getFeaturesForChunk(chunk, { signal }: any = {}) {
-  if (signal?.aborted || isAudioFeaturesCircuitOpen()) return [];
+  if (signal?.aborted) return { features: [], answered: false };
+  if (isAudioFeaturesCircuitOpen()) return { features: [], answered: isAudioFeaturesGone() };
 
   try {
     const response = await authorizedGet(
@@ -150,36 +170,45 @@ async function getFeaturesForChunk(chunk, { signal }: any = {}) {
       { signal },
     );
     if (Array.isArray(response?.audio_features)) {
-      return response.audio_features.map((features, index) =>
-        normalizeFeatures(features, chunk[index]),
-      );
+      return {
+        features: response.audio_features.map((features, index) =>
+          normalizeFeatures(features, chunk[index]),
+        ),
+        answered: true,
+      };
     }
-    return [];
+    return { features: [], answered: true };
   } catch (error) {
-    if (error?.name === 'AbortError') return [];
+    if (error?.name === 'AbortError') return { features: [], answered: false };
     if (CIRCUIT_TRIP_STATUSES.has(error?.status)) {
       tripAudioFeaturesCircuit(error.status, error.retryAfterMs);
       console.warn(
         `Diaton: audio-features returned ${error.status}; switching to AUDIO_ATTRIBUTES_V2`,
       );
-      return [];
+      return { features: [], answered: isAudioFeaturesGone() };
     }
     console.warn('Diaton: batch audio features request failed:', error);
-    return [];
+    return { features: [], answered: false };
   }
 }
 
-export async function getFeatures(ids, { signal }: any = {}) {
-  if (!ids?.length || isAudioFeaturesCircuitOpen()) return [];
-  const chunks = chunkArray(ids, CHUNK_SIZE);
-  const allFeatures = [];
+/** audio-features for `ids`, plus the ids the endpoint never answered for. */
+export async function getFeaturesDetailed(ids, { signal }: any = {}) {
+  const features = [];
+  const unanswered = new Set<string>();
+  if (!ids?.length) return { features, unanswered };
 
-  for (const chunk of chunks) {
-    if (signal?.aborted || isAudioFeaturesCircuitOpen()) break;
-    allFeatures.push(...(await getFeaturesForChunk(chunk, { signal })));
+  for (const chunk of chunkArray(ids, CHUNK_SIZE)) {
+    const result = await getFeaturesForChunk(chunk, { signal });
+    features.push(...result.features);
+    if (!result.answered) for (const id of chunk) unanswered.add(id);
   }
 
-  return allFeatures;
+  return { features, unanswered };
+}
+
+export async function getFeatures(ids, { signal }: any = {}) {
+  return (await getFeaturesDetailed(ids, { signal })).features;
 }
 
 export async function getTrackFeatures(ids, { signal }: any = {}) {
@@ -203,9 +232,12 @@ export async function getTrackFeatures(ids, { signal }: any = {}) {
 /**
  * Schema completeness: once a track has been resolved under the current schema (from either
  * `audio-features` or `audio-attributes-v2`), it does not need to be re-fetched on every render.
+ * A partial record is the exception: it is complete only until `PARTIAL_RETRY_MS` has passed.
  */
-export function isInfoComplete(info) {
+export function isInfoComplete(info, now: number = Date.now()) {
   if (!info || isNegativeMiss(info)) return false;
+  // Resolved while a source was unreachable: good enough to show, but worth asking again later.
+  if (info.partial && !(now - info.fetchedAt < PARTIAL_RETRY_MS)) return false;
   if (info.v >= CACHE_SCHEMA_VERSION) {
     return info.source === 'audio-features' || info.source === 'audio-attributes-v2';
   }
@@ -313,16 +345,16 @@ async function fetchNetworkBatch(idsToFetch, { signal }: any = {}) {
   // All three at once: Spotify's mixing data for key and tempo, audio-features for the descriptors
   // (energy, danceability...) and as a fallback, kind-10 metadata for ISRC, year and popularity.
   const [featuresOutcome, metadataOutcome, attributesOutcome] = await Promise.allSettled([
-    getFeatures(idsToFetch, { signal }),
+    getFeaturesDetailed(idsToFetch, { signal }),
     getTrackFeatures(idsToFetch, { signal }),
-    getAudioAttributes(idsToFetch, { signal }),
+    getAudioAttributesDetailed(idsToFetch, { signal }),
   ]);
 
   if (signal?.aborted) return;
 
   const featuresById = new Map();
-  if (featuresOutcome.status === 'fulfilled' && Array.isArray(featuresOutcome.value)) {
-    for (const track of featuresOutcome.value) {
+  if (featuresOutcome.status === 'fulfilled') {
+    for (const track of featuresOutcome.value.features) {
       if (track?.id) featuresById.set(track.id, track);
     }
   }
@@ -335,11 +367,19 @@ async function fetchNetworkBatch(idsToFetch, { signal }: any = {}) {
   }
 
   const attrById = new Map();
-  if (attributesOutcome.status === 'fulfilled' && Array.isArray(attributesOutcome.value)) {
-    for (const entry of attributesOutcome.value) {
+  if (attributesOutcome.status === 'fulfilled') {
+    for (const entry of attributesOutcome.value.entries) {
       if (entry?.id) attrById.set(entry.id, entry);
     }
   }
+
+  // Which sources actually replied about a track. A request that failed says nothing about whether
+  // Spotify has the analysis, so it must never be recorded as "no data".
+  const featuresAnswered = (id) =>
+    featuresOutcome.status === 'fulfilled' && !featuresOutcome.value.unanswered.has(id);
+  const attributesAnswered = (id) =>
+    attributesOutcome.status === 'fulfilled' && !attributesOutcome.value.failedIds.has(id);
+  const metadataAnswered = metadataOutcome.status === 'fulfilled';
 
   if (signal?.aborted) return;
 
@@ -356,10 +396,16 @@ async function fetchNetworkBatch(idsToFetch, { signal }: any = {}) {
       now,
     );
 
+    const analysisAnswered = featuresAnswered(id) && attributesAnswered(id);
+
     if (merged.source === 'none') {
+      // Left uncached, so the next render asks again, not in 24 hours.
+      if (!analysisAnswered) continue;
       const negative = setNegativeMiss(id, merged);
       idbUpdates.push({ id, val: negative });
     } else {
+      if (analysisAnswered && metadataAnswered) delete merged.partial;
+      else merged.partial = true;
       trackDb[id] = merged;
       idbUpdates.push({ id, val: merged });
     }

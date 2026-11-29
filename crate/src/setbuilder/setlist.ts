@@ -18,7 +18,8 @@ import { getTrackInfoBatch } from '../spotify/metadata.ts';
 import { keyChip } from '../ui/chip.ts';
 import { el } from '../utils/dom.ts';
 import { openDrawer } from './drawer.ts';
-import { exportCSV, exportM3U8, exportRekordboxXML } from './export.ts';
+import { countLinked, exportCSV, exportM3U8, exportRekordboxXML } from './export.ts';
+import { downloadedFilesByTrack } from '../spotify/bridge.ts';
 import { orderSet, scoreSeams, toCandidate } from './sequencer.ts';
 
 const MAX_ROWS = 250;
@@ -166,7 +167,9 @@ export function buildTrackMetaMap(tracks) {
 }
 
 export function hydrateCandidate(track) {
-  const info = track?.id ? trackDb[track.id] : null;
+  // The live record when it is still in memory, else the one the list was loaded with: on a long
+  // list the memory cache has already evicted the first tracks by the time the last ones arrive.
+  const info = (track?.id ? trackDb[track.id] : null) ?? track?.info ?? null;
   const candidate = toCandidate(track, info ?? track);
   if (!candidate) return null;
   return {
@@ -282,6 +285,32 @@ export function readDomTrackDetails(uri) {
 /**
  * Resolve either multi-selected tracks directly (`uris.length > 1`) or the full paginated context.
  */
+/** The tracks that cannot be ordered because Spotify has no key or BPM for them. */
+export function tracksLeftOut(tracks, candidates) {
+  const kept = new Set((candidates || []).map((candidate) => candidate.uri));
+  return (tracks || []).filter((track) => track?.uri && !kept.has(track.uri));
+}
+
+function leftOutNotice(leftOut) {
+  const count = leftOut.length;
+  const details = el('details', 'crate-drawer__leftout');
+  details.appendChild(
+    el(
+      'summary',
+      'crate-drawer__leftout-summary',
+      `${count} track${count === 1 ? ' is' : 's are'} left out: Spotify has no key or BPM for ${count === 1 ? 'it' : 'them'}`,
+    ),
+  );
+  const list = el('ul', 'crate-drawer__leftout-list');
+  for (const track of leftOut) {
+    list.appendChild(
+      el('li', '', track.artist ? `${track.artist} — ${track.title}` : track.title || track.uri),
+    );
+  }
+  details.appendChild(list);
+  return details;
+}
+
 export async function resolvePlannerTracks(uris, { signal, onProgress }: any = {}) {
   const uniqueSelected = Array.from(
     new Set(
@@ -334,29 +363,66 @@ export function setFileName(playlistName, ext) {
   return `${slug || 'diaton-set'}.${ext}`;
 }
 
+/**
+ * What an export that points at audio files can honestly claim. Rekordbox and most players load
+ * audio from disk, so a track that was never downloaded travels as name, key and BPM only, and the
+ * user should hear that from Diaton, not find out from a list of missing files.
+ */
+export function exportLinkNote(format, linked, total) {
+  if (total === 0) return '';
+  const app = format === 'xml' ? 'Rekordbox' : 'A player';
+  if (linked === total) {
+    return `Exported ${total} track${total === 1 ? '' : 's'}, all linked to your downloaded files.`;
+  }
+  const rest =
+    format === 'xml'
+      ? 'the rest carry name, key and BPM only'
+      : 'the rest are Spotify links, which most players cannot open';
+  if (linked === 0) {
+    return `None of these ${total} tracks are downloaded. ${app} can only load files on this computer, so ${rest.replace('the rest', 'they')}.`;
+  }
+  return `Linked ${linked} of ${total} tracks to your downloaded files; ${rest}.`;
+}
+
 /** M3U8, Rekordbox XML, CSV and Copy text, the same in the set builder and the set planner. */
 export function buildExportButtons(getOrder, playlistName) {
   const actions = el('div', 'crate-drawer__actions');
 
+  // Looks up downloaded files first, so the export can point at them. The lookup never throws and
+  // comes back empty without the local helper; the export then links nothing and says so.
+  const exportWithFiles = (button, format, build, mimeType) => {
+    button.addEventListener('click', async () => {
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        const order = getOrder();
+        const locations = await downloadedFilesByTrack();
+        triggerFileDownload(build(order, locations), setFileName(playlistName, format), mimeType);
+        const note = exportLinkNote(format, countLinked(order, locations), order.length);
+        if (note) notify(note);
+      } finally {
+        button.disabled = false;
+      }
+    });
+  };
+
   const m3uBtn = el('button', 'crate-btn crate-btn--ghost', 'M3U8');
   m3uBtn.type = 'button';
-  m3uBtn.addEventListener('click', () => {
-    triggerFileDownload(
-      exportM3U8(getOrder(), { title: playlistName }),
-      setFileName(playlistName, 'm3u8'),
-      'audio/x-mpegurl;charset=utf-8',
-    );
-  });
+  exportWithFiles(
+    m3uBtn,
+    'm3u8',
+    (order, locations) => exportM3U8(order, { title: playlistName, locations }),
+    'audio/x-mpegurl;charset=utf-8',
+  );
 
   const xmlBtn = el('button', 'crate-btn crate-btn--ghost', 'Rekordbox XML');
   xmlBtn.type = 'button';
-  xmlBtn.addEventListener('click', () => {
-    triggerFileDownload(
-      exportRekordboxXML(getOrder(), { playlistName }),
-      setFileName(playlistName, 'xml'),
-      'application/xml;charset=utf-8',
-    );
-  });
+  exportWithFiles(
+    xmlBtn,
+    'xml',
+    (order, locations) => exportRekordboxXML(order, { playlistName, locations }),
+    'application/xml;charset=utf-8',
+  );
 
   const csvBtn = el('button', 'crate-btn crate-btn--ghost', 'CSV');
   csvBtn.type = 'button';
@@ -420,6 +486,7 @@ export async function openSetPlanner(uris) {
   if (drawer.signal.aborted) return;
 
   const candidates = tracks.map(hydrateCandidate).filter(Boolean);
+  const leftOut = tracksLeftOut(tracks, candidates);
   if (candidates.length < 2) {
     drawer.setSubtitle('Not enough analysed tracks');
     drawer.setBody(
@@ -440,10 +507,21 @@ export async function openSetPlanner(uris) {
     const roughCount = analysis.roughIndices.length;
 
     drawer.setSubtitle(
-      `${ordered.length} tracks · ${roughCount === 0 ? 'every transition mixes' : `${roughCount} clash${roughCount === 1 ? '' : 'es'}`}`,
+      [
+        `${ordered.length} tracks`,
+        leftOut.length > 0 ? `${leftOut.length} left out` : '',
+        roughCount === 0
+          ? 'every transition mixes'
+          : `${roughCount} clash${roughCount === 1 ? '' : 'es'}`,
+      ]
+        .filter(Boolean)
+        .join(' · '),
     );
 
     const bodyFrag = el('div');
+
+    // Say which tracks are missing from the set, and why, before anything is saved or exported.
+    if (leftOut.length > 0) bodyFrag.appendChild(leftOutNotice(leftOut));
 
     // Arc preset selector.
     const arcSection = el('div', 'crate-drawer__section');

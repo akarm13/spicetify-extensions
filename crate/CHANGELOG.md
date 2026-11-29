@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+### Nothing goes missing without a word
+
+- A network blip no longer blanks rows for a day. A request that failed used to be remembered as
+  "Spotify has no data for this track" for 24 hours, across restarts. Only a real "no data" answer
+  is remembered now, and a failed track is asked about again the next time it is on screen.
+- An expired Spotify token pauses the older analysis source for a minute, not until you restart
+  Spotify, and a token that is not there yet at startup no longer counts as a refusal.
+- A track that resolved while one of Spotify's sources was unreachable, and so has key and tempo
+  but no energy, is fetched again after ten minutes and no longer stays half-filled.
+- **Order this list as a set** says how many tracks it left out because Spotify has no key or BPM
+  for them, and lists them. They used to disappear from the saved playlist and the exports.
+- Lists longer than 5,000 tracks keep every track in the set builder. The oldest ones were being
+  dropped while the last ones loaded.
+
+### Exports that open where you take them
+
+- **Rekordbox XML** and **M3U8** point at the files the download helper saved, wherever it has
+  them. Rekordbox XML no longer writes a Spotify link as a file location: a track with no file is
+  listed with its name, key and BPM. Each export says how many tracks it could link.
+- **CSV** opens correctly in Excel: `F♯m` and titles outside ASCII are no longer garbled, and a
+  title that starts with `=`, `+`, `-` or `@` is written as text (with a leading apostrophe) and
+  cannot run as a formula.
+- Control characters in a title or artist no longer reach an export, where they made the XML
+  invalid.
+
+### Downloads
+
+- Asking for a track you already have no longer rewrites its tags. Only empty fields are filled,
+  so a comment, key or BPM you edited by hand stays.
+- A different remix of the same track is no longer downloaded in place of the one you asked for,
+  and neither is an acapella, demo, clean or mono version. Diaton asks you to pick. A lone search
+  result is also turned down when its length is more than five seconds off.
+- The helper's job list takes `?limit=` (up to 1,000), which the exports use to find your files.
+  Update the helper to get more than the last 50 downloads linked.
+
 ## v1.0.1
 
 ### A calmer Next Up and a clearer key popover

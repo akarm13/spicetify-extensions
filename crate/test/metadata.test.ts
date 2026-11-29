@@ -6,6 +6,8 @@ import {
   getTrackInfoBatch,
   getTrackSourceComparison,
   isAudioFeaturesCircuitOpen,
+  isInfoComplete,
+  PARTIAL_RETRY_MS,
   resetMetadataState,
 } from '../src/spotify/metadata.ts';
 import {
@@ -379,4 +381,137 @@ test("Spotify's mixing data wins over audio-features for key and tempo", async (
   assert.equal(info.mode, 1);
   assert.equal(info.tempo, 128);
   assert.equal(info.energy, 81, 'descriptors still come from audio-features');
+});
+
+// --- A request that failed is not the same as Spotify having no data ---
+
+function okFeatures(url) {
+  const ids = new URL(url).searchParams.get('ids').split(',');
+  return {
+    ok: true,
+    status: 200,
+    json: async () => ({
+      audio_features: ids.map((id) => ({ id, key: 9, mode: 0, tempo: 126, energy: 0.8 })),
+    }),
+  };
+}
+
+function okBytes(buf) {
+  return {
+    ok: true,
+    status: 200,
+    arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+  };
+}
+
+test('a failed request is not cached as "no data": the track is asked about again', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+  t.mock.method(console, 'warn', () => {});
+
+  let online = false;
+  let fetchCount = 0;
+  globalThis.fetch = async (url) => {
+    fetchCount += 1;
+    if (!online) throw new TypeError('Failed to fetch');
+    if (url.includes('/audio-features')) return okFeatures(url);
+    return okBytes(new Uint8Array(0));
+  };
+
+  assert.equal(await getTrackInfo('blip1'), null);
+  assert.equal(hasActiveNegativeMiss('blip1'), false);
+  assert.equal(trackDb.blip1, undefined);
+
+  // Back online: the same track resolves, where a negative miss would have hidden it for 24 hours.
+  online = true;
+  const countWhileOffline = fetchCount;
+  const info = await getTrackInfo('blip1');
+  assert.ok(fetchCount > countWhileOffline);
+  assert.equal(info.key, 9);
+  assert.equal(info.tempo, 126);
+});
+
+test('mixing data failing while audio-features is empty is not a negative miss either', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(globalThis.crypto, 'getRandomValues', (array) => array.fill(0));
+
+  globalThis.fetch = async (url, init) => {
+    if (url.includes('/audio-features')) {
+      return { ok: true, status: 200, json: async () => ({ audio_features: [null] }) };
+    }
+    if (init.body.includes(0xde)) {
+      return { ok: false, status: 503, headers: new Headers() };
+    }
+    return okBytes(new Uint8Array(0));
+  };
+
+  assert.equal(await getTrackInfo('half1'), null);
+  assert.equal(hasActiveNegativeMiss('half1'), false);
+});
+
+test('a 401 pauses audio-features briefly, and a missing token does not trip it at all', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+  t.mock.method(console, 'warn', () => {});
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+
+  globalThis.fetch = async (url) => {
+    if (url.includes('/audio-features')) {
+      return { ok: false, status: 401, headers: new Headers(), json: async () => ({}) };
+    }
+    return okBytes(new Uint8Array(0));
+  };
+
+  await getTrackInfoBatch(['auth1']);
+  assert.equal(isAudioFeaturesCircuitOpen(), true);
+  t.mock.timers.tick(61_000);
+  assert.equal(isAudioFeaturesCircuitOpen(), false, 'a 401 must not last the session');
+
+  // No token yet (startup): nothing was sent, so nothing was refused.
+  resetMetadataState();
+  globalThis.Spicetify.Platform.AuthorizationAPI.getState = () => ({ token: null });
+  await getTrackInfoBatch(['auth2']);
+  assert.equal(isAudioFeaturesCircuitOpen(), false);
+  assert.equal(hasActiveNegativeMiss('auth2'), false);
+});
+
+test('a record resolved while audio-features was rate-limited is partial and fetched again', async (t) => {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  await clearAllCache();
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(globalThis.crypto, 'getRandomValues', (array) => array.fill(0));
+  t.mock.timers.enable({ apis: ['Date'], now: 2_000_000 });
+
+  const k222 = makeKind222Response([{ id: 'p1', bpm: 128, keyName: 'A', mode: 0, camelot: '8A' }]);
+  let limited = true;
+  globalThis.fetch = async (url, init) => {
+    if (url.includes('/audio-features')) {
+      if (limited) {
+        return { ok: false, status: 429, headers: new Headers({ 'retry-after': '60' }) };
+      }
+      return okFeatures(url);
+    }
+    return okBytes(init.body.includes(0xde) ? k222 : new Uint8Array(0));
+  };
+
+  const first = await getTrackInfo('p1');
+  assert.equal(first.tempo, 128);
+  assert.equal(first.energy, null);
+  assert.equal(first.partial, true);
+  assert.equal(isInfoComplete(first), true, 'usable straight away');
+
+  limited = false;
+  t.mock.timers.tick(PARTIAL_RETRY_MS + 1);
+  assert.equal(isInfoComplete(trackDb.p1), false, 'due for another try');
+
+  const second = await getTrackInfo('p1');
+  assert.equal(second.energy, 80);
+  assert.equal(second.partial, undefined);
+  assert.equal(second.tempo, 128, 'mixing data still wins for tempo');
 });

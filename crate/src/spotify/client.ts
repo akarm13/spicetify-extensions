@@ -76,8 +76,10 @@ export function buildRequestSignal(signal, timeoutMs: any = DEFAULT_TIMEOUT_MS) 
 export function getSpotifyAuthHeaders(extra: any = {}) {
   const token = Spicetify?.Platform?.AuthorizationAPI?.getState?.()?.token?.accessToken;
   if (!token) {
+    // No HTTP status on purpose: nothing was sent, so this must not read as Spotify refusing the
+    // request. The token is simply not there yet (startup) or between renewals.
     const error: any = new Error('Diaton: missing Spotify access token');
-    error.status = 401;
+    error.code = 'NO_TOKEN';
     throw error;
   }
 

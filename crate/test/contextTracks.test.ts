@@ -2,7 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { clearContextCache, loadContextTracks } from '../src/spotify/contextTracks.ts';
-import { clearAllCache, idb, trackDb } from '../src/data/trackCache.ts';
+import {
+  clearAllCache,
+  getMemoryCacheSize,
+  idb,
+  MAX_MEMORY_ENTRIES,
+  setMemoryCacheLimit,
+  trackDb,
+} from '../src/data/trackCache.ts';
+import { hydrateCandidate, tracksLeftOut } from '../src/setbuilder/setlist.ts';
 import { resetMetadataState } from '../src/spotify/metadata.ts';
 
 function makeTrackItems(start, count) {
@@ -139,4 +147,75 @@ test('loadContextTracks paginates LibraryAPI.getTracks and supports AbortSignal 
   const tracks = await loadContextTracks();
   assert.equal(tracks.length, 260);
   assert.equal(calls, 2);
+});
+
+test('a list longer than the memory cache keeps every track, and unanalysed ones are reported', async (t) => {
+  const prevSpicetify = globalThis.Spicetify;
+  const prevIdb = globalThis.indexedDB;
+  const prevFetch = globalThis.fetch;
+  t.after(async () => {
+    setMemoryCacheLimit(MAX_MEMORY_ENTRIES);
+    clearContextCache();
+    resetMetadataState();
+    await clearAllCache();
+    idb.reset();
+    globalThis.Spicetify = prevSpicetify;
+    globalThis.indexedDB = prevIdb;
+    globalThis.fetch = prevFetch;
+  });
+
+  idb.reset();
+  globalThis.indexedDB = undefined;
+  clearContextCache();
+  resetMetadataState();
+  await clearAllCache();
+  setMemoryCacheLimit(150);
+
+  const total = 400;
+  const allItems = makeTrackItems(0, total);
+  // tr7 and tr300 have no analysis anywhere.
+  const unanalysed = new Set(['tr7', 'tr300']);
+
+  globalThis.Spicetify = {
+    Platform: {
+      History: { location: { pathname: '/playlist/huge' } },
+      AuthorizationAPI: { getState: () => ({ token: { accessToken: 'test-token' } }) },
+      PlaylistAPI: {
+        getContents: async (_uri, { offset, limit }) => ({
+          items: allItems.slice(offset, offset + limit),
+          totalLength: total,
+        }),
+      },
+    },
+  };
+  globalThis.fetch = async (url) => {
+    if (url.includes('/audio-features')) {
+      const ids = new URL(url).searchParams.get('ids').split(',');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          audio_features: ids.map((id) =>
+            unanalysed.has(id) ? null : { id, key: 5, mode: 1, tempo: 124 },
+          ),
+        }),
+      };
+    }
+    return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array(0).buffer };
+  };
+
+  const tracks = await loadContextTracks();
+  assert.equal(tracks.length, total, 'every track comes back, analysed or not');
+  assert.ok(getMemoryCacheSize() <= 150, 'the memory cache really did evict');
+
+  // The first tracks left the memory cache long ago, and still carry their record.
+  assert.equal(trackDb.tr0, undefined);
+  assert.equal(tracks[0].info.tempo, 124);
+
+  const candidates = tracks.map(hydrateCandidate).filter(Boolean);
+  assert.equal(candidates.length, total - 2);
+  assert.deepEqual(
+    tracksLeftOut(tracks, candidates).map((track) => track.id),
+    ['tr7', 'tr300'],
+  );
 });

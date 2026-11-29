@@ -43,13 +43,16 @@ list by key fit, tempo and energy. **Add** queues a pick instead of interrupting
 **Steady**, **Build** or **Cool down**, then:
 
 - **Save as new playlist**: never touches the playlist you started from
-- export as **M3U8**, **Rekordbox XML** or **CSV**, with key and BPM included
+- export as **M3U8**, **Rekordbox XML** or **CSV**, with key and BPM included. Tracks the download
+  helper has saved are written as those files, so Rekordbox and players can load them; the rest are
+  listed by name, key and BPM, and the export tells you how many it could link
 
 ![The set builder ranking what follows the current track](img/set-builder.png)
 
 **Order this list as a set** sequences a whole playlist (or the tracks you selected) so each track
 mixes into the next, shaped as **Smooth**, **Warm-up → Peak** or **Peak → Cooldown**. It is read
-only: Diaton never reorders a playlist.
+only: Diaton never reorders a playlist. Tracks Spotify has no key or BPM for cannot be placed; the
+panel says how many were left out and which.
 
 ### Now playing and what's next
 
@@ -124,10 +127,12 @@ whose signed link works in any browser for an hour.
 
 ## Where the data comes from
 
-Key and tempo come from Spotify's `audio-features` endpoint. When it has no analysis for a track,
-Diaton asks the `AUDIO_ATTRIBUTES_V2` trait, the same data Spotify's own mixing view reads. Results
-are cached on your machine (memory plus IndexedDB), tracks with no data are not asked about again for
-24 hours, and Diaton backs off when Spotify rate-limits it. Nothing is sent anywhere except Spotify
+Key and tempo come from the `AUDIO_ATTRIBUTES_V2` trait, the data Spotify's own mixing view reads,
+so Diaton's column agrees with Spotify's. The older `audio-features` endpoint fills in what that
+lacks, along with energy and the other descriptors. Results are cached on your machine (memory plus
+IndexedDB). A track Spotify has no data for is not asked about again for 24 hours; a request that
+merely failed is not remembered that way and is tried again. Diaton backs off when Spotify
+rate-limits it. Nothing is sent anywhere except Spotify
 and, if you use downloads, the helper on your own computer or your own bridge.
 
 ## Development
