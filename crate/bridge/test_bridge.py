@@ -401,6 +401,33 @@ class TestConcurrencyPersistenceAndManagement(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
+    def test_job_list_takes_a_limit_for_exports(self) -> None:
+        fx = BridgeServerFixture(
+            self.root,
+            processor=lambda url, **_: {"status": "error", "error": "not needed"},
+            download_root=self.downloads,
+        )
+        try:
+            for i in range(4):
+                st, _, _ = fx.request(
+                    "POST", "/jobs", body={"url": f"https://tidal.com/track/{200000 + i}"}
+                )
+                self.assertEqual(st, 202)
+
+            def count(path: str) -> int:
+                st, _, data = fx.request("GET", path)
+                self.assertEqual(st, 200)
+                return len(json.loads(data)["jobs"])
+
+            self.assertEqual(count("/jobs"), 4)
+            self.assertEqual(count("/jobs?limit=2"), 2)
+            self.assertEqual(count("/jobs?limit=1000"), 4)
+            # Nonsense falls back to something sane rather than failing the request.
+            self.assertEqual(count("/jobs?limit=abc"), 4)
+            self.assertEqual(count("/jobs?limit=0"), 1)
+        finally:
+            fx.close()
+
     def test_concurrent_reads_and_writes_no_lock_races(self) -> None:
         def slow_processor(url, *, download_root=None, **_):
             time.sleep(0.02)
@@ -733,6 +760,137 @@ class TestMatcherTaggingAndSubprocess(unittest.TestCase):
             ):
                 self.assertIn(field, cand)
             self.assertTrue(cand["url"].startswith("https://tidal.com/track/"))
+
+    def test_a_different_remix_or_variant_is_never_picked_silently(self) -> None:
+        wanted = {"title": "Glue - Bicep Remix", "artist": "Bicep", "duration_ms": 300_000}
+
+        def item(version: str | None, duration: int = 300) -> dict:
+            return {
+                "id": 900,
+                "title": "Glue",
+                "version": version,
+                "artists": [{"name": "Bicep"}],
+                "duration": duration,
+                "audioQuality": "LOSSLESS",
+            }
+
+        # The remix asked for, however the service words it.
+        chosen, _, method = matcher.select_best_candidate([item("Bicep Remix")], wanted)
+        self.assertEqual((chosen or {}).get("id"), 900)
+        self.assertEqual(method, "search")
+
+        # Someone else's remix of the same track is a question for the user.
+        chosen, candidates, method = matcher.select_best_candidate([item("Hammer Remix")], wanted)
+        self.assertIsNone(chosen)
+        self.assertEqual(method, "ambiguous")
+        self.assertEqual(len(candidates), 1)
+
+        # Variants no keyword list knows about.
+        plain = {"title": "Glue", "artist": "Bicep", "duration_ms": 300_000}
+        for version in ("Acapella", "Demo", "Clean", "Mono"):
+            chosen, _, _ = matcher.select_best_candidate([item(version)], plain)
+            self.assertIsNone(chosen, version)
+
+        # Wording that means the same recording still matches.
+        for version in (None, "Original Mix", "Album Version"):
+            chosen, _, _ = matcher.select_best_candidate([item(version)], plain)
+            self.assertIsNotNone(chosen, version)
+        self.assertEqual(
+            matcher.extract_version_descriptors("Song - Remastered 2011"),
+            matcher.extract_version_descriptors("Song", "2011 Remaster"),
+        )
+        self.assertEqual(matcher.extract_version_descriptors("Song (feat. Someone)"), set())
+
+        # A lone result of the wrong length is not taken on title and artist alone.
+        chosen, _, method = matcher.select_best_candidate([item(None, duration=420)], plain)
+        self.assertIsNone(chosen)
+        self.assertEqual(method, "ambiguous")
+
+    def test_tagging_an_existing_file_fills_gaps_and_keeps_what_is_there(self) -> None:
+        flac_file = self.root / "mine.flac"
+        aiff_file = self.root / "mine.aiff"
+        flac_file.write_bytes(b"fLaC")
+        aiff_file.write_bytes(b"FORM")
+        saved: dict = {}
+
+        class FakeFLAC(dict):
+            def __init__(self, path: str) -> None:
+                super().__init__({"COMMENT": ["peak time, play after 1am"], "BPM": ["125"]})
+
+            def save(self) -> None:
+                saved["flac"] = dict(self)
+
+        class FakeID3Tags:
+            def __init__(self) -> None:
+                self.frames: list = [("COMM", "my own note")]
+
+            def delall(self, key: str) -> None:
+                self.frames = [f for f in self.frames if f[0] != key]
+
+            def getall(self, key: str) -> list:
+                return [f for f in self.frames if f[0] == key]
+
+            def add(self, frame) -> None:
+                self.frames.append((frame["frame"], frame))
+
+        class FakeAIFF:
+            def __init__(self, path: str) -> None:
+                self.tags = FakeID3Tags()
+
+            def save(self) -> None:
+                saved["aiff"] = list(self.tags.frames)
+
+        fake_flac_mod = types.ModuleType("mutagen.flac")
+        fake_flac_mod.FLAC = FakeFLAC
+        fake_aiff_mod = types.ModuleType("mutagen.aiff")
+        fake_aiff_mod.AIFF = FakeAIFF
+        fake_id3_mod = types.ModuleType("mutagen.id3")
+        for name in ("TBPM", "TKEY", "COMM", "TSRC"):
+            setattr(fake_id3_mod, name, lambda _n=name, **kw: {"frame": _n, **kw})
+
+        meta = {"bpm": 124.4, "camelot": "8A", "key": "Am"}
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "mutagen": types.ModuleType("mutagen"),
+                "mutagen.flac": fake_flac_mod,
+                "mutagen.aiff": fake_aiff_mod,
+                "mutagen.id3": fake_id3_mod,
+            },
+        ):
+            matcher.tag_audio_file(flac_file, meta, overwrite=False)
+            self.assertEqual(saved["flac"]["COMMENT"], ["peak time, play after 1am"])
+            self.assertEqual(saved["flac"]["BPM"], ["125"])
+            self.assertEqual(saved["flac"]["INITIALKEY"], ["8A"])  # the gap is filled
+
+            matcher.tag_audio_file(aiff_file, meta, overwrite=False)
+            self.assertIn(("COMM", "my own note"), saved["aiff"])
+            self.assertEqual(len([f for f in saved["aiff"] if f[0] == "COMM"]), 1)
+            self.assertIn("TKEY", [name for name, _ in saved["aiff"]])
+
+            # A file the bridge has just downloaded is still tagged in full.
+            matcher.tag_audio_file(flac_file, meta)
+            self.assertEqual(saved["flac"]["BPM"], ["124"])
+
+        # The "already downloaded" path is the one that must not overwrite.
+        with mock.patch.object(matcher, "tag_audio_file", return_value={"tagged": True}) as tag:
+            with mock.patch.object(matcher, "probe_audio", return_value={}):
+                matcher._postprocess_result(
+                    {"status": "exists", "file": str(flac_file)},
+                    metadata=meta,
+                    output_format="flac",
+                    download_root=self.root,
+                    timeout=60,
+                )
+                self.assertFalse(tag.call_args.kwargs["overwrite"])
+                matcher._postprocess_result(
+                    {"status": "downloaded", "file": str(flac_file)},
+                    metadata=meta,
+                    output_format="flac",
+                    download_root=self.root,
+                    timeout=60,
+                )
+                self.assertTrue(tag.call_args.kwargs["overwrite"])
 
     def test_dj_tagging_flac_aiff_and_missing_mutagen(self) -> None:
         flac_file = self.root / "track.flac"

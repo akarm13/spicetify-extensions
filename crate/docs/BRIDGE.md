@@ -126,7 +126,7 @@ of origins. If you hit a CORS error, run `location.origin` in Spotify DevTools, 
 | Method | Path               | Auth               | Notes                                                                                  |
 | ------ | ------------------ | ------------------ | -------------------------------------------------------------------------------------- |
 | GET    | `/health`          | Bearer             | Returns `ok`, `status`, binary/library capabilities, supported formats.                |
-| GET    | `/` or `/jobs`     | Bearer             | Recent jobs (newest first, up to 50) + current queue depth.                            |
+| GET    | `/` or `/jobs`     | Bearer             | Recent jobs (newest first, 50 or `?limit=` up to 1000) + current queue depth.          |
 | POST   | `/jobs`            | Bearer             | `{url, format?, metadata?}` → `202` queued/reused job.                                 |
 | GET    | `/jobs/:id`        | Bearer             | Status (`queued`, `running`, `downloaded`, `exists`, `needs_selection`, `error`).      |
 | DELETE | `/jobs/:id`        | Bearer             | Deletes job record; pass `?delete_file=1` to also remove the audio file.               |
@@ -165,7 +165,7 @@ In local mode (`diaton-helper run`) there is no token: requests must have a loop
 - `format` accepts `"flac"` (default) or `"aiff"` (CDJ-safe 16-bit/44.1 kHz PCM with ID3v2 tags and preserved artwork).
 - Matching runs **ISRC first** when provided, falling back to normalized artist + title + duration scoring.
 - If the matched file's duration differs from `metadata.duration_ms` by more than 5 seconds, `warnings` and `duration_drift_s` flag the potential Radio Edit / Extended Mix mismatch.
-- When `mutagen` is installed, the bridge tags `BPM`/`TBPM`, `INITIALKEY`/`TKEY`, `COMMENT` (Camelot + key + energy), and `ISRC`/`TSRC` without stripping embedded cover art.
+- When `mutagen` is installed, the bridge tags `BPM`/`TBPM`, `INITIALKEY`/`TKEY`, `COMMENT` (Camelot + key + energy), and `ISRC`/`TSRC` without stripping embedded cover art. A job that ends as `exists` fills only the tags that are empty, so edits made to the file since are kept.
 
 ## Security & persistence notes
 

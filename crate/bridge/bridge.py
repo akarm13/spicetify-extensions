@@ -917,7 +917,13 @@ def make_handler(app: BridgeApp) -> type[BaseHTTPRequestHandler]:
                 return
 
             if parsed.path in {"/", "/jobs"}:
-                recent, queued = app.store.list_with_queue_count(limit=50)
+                # The list in settings shows the last 50; an export asks for more, to find the
+                # files of every track in a set.
+                try:
+                    limit = int(parse_qs(parsed.query).get("limit", ["50"])[0])
+                except ValueError:
+                    limit = 50
+                recent, queued = app.store.list_with_queue_count(limit=max(1, min(limit, 1000)))
                 payload = [app.public_job(job) for job in recent]
                 self.reply(200, {"jobs": payload, "queue": queued})
                 return

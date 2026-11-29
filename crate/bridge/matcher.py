@@ -194,6 +194,44 @@ def extract_version_tags(title: str | None, version: str | None = None) -> set[s
     return tags
 
 
+# Descriptors that name the same recording as the bare title, and guest credits, which say who is
+# on the track and nothing about which version it is.
+_NEUTRAL_VERSIONS = {"", "original", "album"}
+# Filler that services word differently for the same thing: "Extended Mix" / "Extended Version".
+_VERSION_FILLER = re.compile(r"\b(mix|version|digital)\b")
+_GUEST_CREDIT = re.compile(r"^(feat|ft|featuring|with)\b")
+
+
+def extract_version_descriptors(title: str | None, version: str | None = None) -> set[str]:
+    """The words that say which version a title is: "(Bicep Remix)", "- Acapella", a version field.
+
+    ``extract_version_tags`` only knows a fixed keyword list, so to it "(A Remix)" and "(B Remix)"
+    are the same thing and "(Acapella)" or "(Taylor's Version)" are nothing at all. Comparing the
+    descriptor text itself tells them apart. Years are dropped, so "2011 Remaster" and "Remastered
+    2011" still agree with a plain "Remaster".
+    """
+    raw = str(title or "")
+    parts = re.findall(r"[\(\[]([^\)\]]*)[\)\]]", raw)
+    outside = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", raw)
+    suffix = re.search(r"\s+-\s+(.*)$", outside)
+    if suffix:
+        parts.append(suffix.group(1))
+    if version:
+        parts.append(str(version))
+
+    descriptors: set[str] = set()
+    for part in parts:
+        text = normalize_text(part)
+        text = re.sub(r"\b(19|20)\d{2}\b", " ", text)
+        text = re.sub(r"\bremastered\b", "remaster", text)
+        text = _VERSION_FILLER.sub(" ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if text in _NEUTRAL_VERSIONS or _GUEST_CREDIT.match(text):
+            continue
+        descriptors.add(text)
+    return descriptors
+
+
 def strip_version_parentheticals(title: str | None) -> str:
     if not title:
         return ""
@@ -365,7 +403,18 @@ def score_candidate(candidate: dict[str, Any], metadata: dict[str, Any]) -> floa
     # Version tag alignment prevents silently substituting Remix/Radio Edit/Live.
     target_tags = extract_version_tags(target_title)
     cand_tags = extract_version_tags(candidate.get("title"), candidate.get("version"))
-    if target_tags == cand_tags:
+    target_versions = extract_version_descriptors(target_title)
+    cand_versions = extract_version_descriptors(candidate.get("title"), candidate.get("version"))
+    if target_tags == cand_tags and target_versions != cand_versions:
+        # Same kind of version, different one: another remixer, or a variant no keyword covers.
+        # One side merely saying more ("Live" / "Live at Wembley") is the milder case.
+        target_words = {word for text in target_versions for word in text.split()}
+        cand_words = {word for text in cand_versions for word in text.split()}
+        nested = bool(target_words and cand_words) and (
+            target_words <= cand_words or cand_words <= target_words
+        )
+        score -= 18.0 if nested else 30.0
+    elif target_tags == cand_tags:
         score += 20.0
     elif target_tags.issubset(cand_tags) or cand_tags.issubset(target_tags):
         score -= 18.0
@@ -405,6 +454,16 @@ def score_candidate(candidate: dict[str, Any], metadata: dict[str, Any]) -> floa
 
     score += _quality_rank_for_candidate(candidate) * 1.5
     return score
+
+
+def _duration_disagrees(candidate: dict[str, Any], metadata: dict[str, Any]) -> bool:
+    """True when both lengths are known and differ by more than the drift threshold."""
+    try:
+        wanted = float(metadata.get("duration_ms")) / 1000.0
+        found = float(candidate.get("duration_s"))
+    except (TypeError, ValueError):
+        return False
+    return abs(found - wanted) > DURATION_DRIFT_THRESHOLD_S
 
 
 def select_best_candidate(
@@ -457,7 +516,9 @@ def select_best_candidate(
 
     if len(scored) == 1:
         top_score, top_cand = scored[0]
-        if top_score >= 60.0:
+        # With nothing to compare it against, a lone result is taken only if its length agrees
+        # too: a different length is the one sign left that it is another version.
+        if top_score >= 60.0 and not _duration_disagrees(top_cand, metadata):
             return (top_cand, ordered, "search")
         return (None, ordered, "ambiguous")
 
@@ -806,8 +867,14 @@ def build_dj_comment(metadata: dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
-def tag_audio_file(file_path: str | Path, metadata: dict[str, Any] | None) -> dict[str, Any]:
+def tag_audio_file(
+    file_path: str | Path, metadata: dict[str, Any] | None, *, overwrite: bool = True
+) -> dict[str, Any]:
     """Write DJ metadata tags (BPM, INITIALKEY, COMMENT, ISRC) via mutagen, preserving cover art.
+
+    With ``overwrite=False`` only empty fields are filled. That is for a file that was already on
+    disk: its comment, key or BPM may have been edited by hand since, and a repeat request must
+    not undo that.
 
     Non-fatal when mutagen is unavailable or metadata has no DJ fields.
     """
@@ -845,11 +912,11 @@ def tag_audio_file(file_path: str | Path, metadata: dict[str, Any] | None) -> di
         if suffix == ".flac":
             audio = FLAC(str(path))
             # FLAC.save() preserves embedded Picture blocks automatically.
-            if bpm_str:
+            if bpm_str and (overwrite or not audio.get("BPM")):
                 audio["BPM"] = [bpm_str]
-            if initial_key:
+            if initial_key and (overwrite or not audio.get("INITIALKEY")):
                 audio["INITIALKEY"] = [initial_key]
-            if comment:
+            if comment and (overwrite or not audio.get("COMMENT")):
                 audio["COMMENT"] = [comment]
             if isrc and not audio.get("ISRC"):
                 audio["ISRC"] = [isrc]
@@ -861,13 +928,13 @@ def tag_audio_file(file_path: str | Path, metadata: dict[str, Any] | None) -> di
             if audio.tags is None:
                 audio.add_tags()
             # Existing APIC cover art frames remain untouched when setting individual frames.
-            if bpm_str:
+            if bpm_str and (overwrite or not audio.tags.getall("TBPM")):
                 audio.tags.delall("TBPM")
                 audio.tags.add(TBPM(encoding=3, text=[bpm_str]))
-            if initial_key:
+            if initial_key and (overwrite or not audio.tags.getall("TKEY")):
                 audio.tags.delall("TKEY")
                 audio.tags.add(TKEY(encoding=3, text=[initial_key]))
-            if comment:
+            if comment and (overwrite or not audio.tags.getall("COMM")):
                 audio.tags.delall("COMM")
                 audio.tags.add(COMM(encoding=3, lang="eng", desc="", text=[comment]))
             if isrc and not audio.tags.getall("TSRC"):
@@ -1054,7 +1121,10 @@ def _postprocess_result(
     else:
         result["format"] = "flac"
 
-    tag_outcome = tag_audio_file(file_path, metadata)
+    # A file that was already there keeps whatever its owner has written into it since.
+    tag_outcome = tag_audio_file(
+        file_path, metadata, overwrite=result.get("status") != "exists"
+    )
     if tag_outcome.get("warning"):
         warnings.append(str(tag_outcome["warning"]))
     result["tagged"] = bool(tag_outcome.get("tagged"))

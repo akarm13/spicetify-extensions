@@ -65,7 +65,8 @@ To update: `uv tool upgrade diaton-helper`. To remove: `diaton-helper autostart 
 2. The helper looks the track up on Tidal by ISRC first, then by artist, title and length. If
    several versions fit (a radio edit and an extended mix, say), Diaton asks you to pick.
 3. tiddl downloads the best quality Tidal has into the folder as `Artist - Title [Tidal ID].flac`.
-   Asking for the same track again finds that file instead of downloading it twice.
+   Asking for the same track again finds that file instead of downloading it twice, and leaves any
+   tags you have edited as they are.
 4. The helper reads the file back to check its length and quality, warns if the length differs from
    Spotify's by more than five seconds, and writes `BPM`, `INITIALKEY` (the Camelot code) and a
    comment with the key and energy.
