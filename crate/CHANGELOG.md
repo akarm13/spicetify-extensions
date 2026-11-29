@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.0.1
 
 ### A calmer Next Up and a clearer key popover
 
