@@ -23,6 +23,7 @@ import {
   findNowPlayingWidget,
 } from './player/nowPlaying.ts';
 import { registerDownloadMenu } from './download/menu.ts';
+import { disposeDownloadProgress } from './download/progress.ts';
 import { clearFilter, initKeyFilter } from './tracklist/filter.ts';
 import { registerSetBuilderMenu } from './setbuilder/builder.ts';
 import { registerSetlistMenu } from './setbuilder/setlist.ts';
@@ -207,6 +208,7 @@ async function start() {
 
   window.__crateDispose = () => {
     cancelTrackInfoQueue();
+    disposeDownloadProgress();
     disposeKeyPopover();
     unmountNowPlaying();
     resetColumnState();

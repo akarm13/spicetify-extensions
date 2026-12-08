@@ -219,9 +219,11 @@ widen that to Liked Songs or another playlist, but only when asked, and only on 
 library costs a request for every hundred tracks, which is not something to spend on a guess.
 
 Ranking is key fit (60%), tempo (25%), energy (15%). Key dominates because a clashing key cannot be
-rescued by a good tempo match; the other two are tie-breakers. The tempo term measures distance
-inside a 16 BPM window and then floors at zero — past that you are pitching anyway, so the
-difference stops being a reason to prefer one track over another.
+rescued by a good tempo match; the other two are tie-breakers. The tempo term measures percentage
+pitch shift across 1×, 2×, and 0.5× tempos: it drops from 1.0 at 0% to 0.35 at the ±6% pitch window
+(~1 semitone), tapers to zero at ±10% max pitch, and floors at zero beyond that — past ±10% you are
+outside normal pitch-fader range, so the difference stops being a reason to prefer one track over
+another.
 
 Choosing a suggestion plays it and re-ranks from there, so building a set is one decision at a time
 rather than a wall of filters.

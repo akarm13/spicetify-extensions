@@ -3,6 +3,7 @@ import { trackDb } from '../data/trackCache.ts';
 import { camelotFromKey, keyName } from '../music/theory.ts';
 import {
   createJob,
+  deleteJob,
   fetchFile,
   fileNameFor,
   helperStatus,
@@ -16,6 +17,7 @@ import {
 import { openSettings } from '../ui/settings.ts';
 import { el } from '../utils/dom.ts';
 import { ensureWritable, hasFileInFolder, loadFolder, writeIntoFolder } from './folder.ts';
+import { enqueueDownloadBatch } from './progress.ts';
 
 /**
  * Right-click a track (or download a whole set) -> fetch the matched lossless copy via the bridge.
@@ -77,8 +79,6 @@ export function forgetHelperReady() {
 export function forgetHelperVersionNotice() {
   warnedOutdated = false;
 }
-
-let batchQueue: Promise<any> = Promise.resolve();
 
 function notify(message, isError: any = false) {
   if (typeof Spicetify !== 'undefined' && Spicetify?.showNotification) {
@@ -237,6 +237,7 @@ export async function deliver(
     folder,
     openInBrowser = CONFIG.openInBrowser,
     signal,
+    quiet = false,
     loadFolderFn = loadFolder,
     ensureWritableFn = ensureWritable,
     hasFileInFolderFn = hasFileInFolder,
@@ -254,15 +255,16 @@ export async function deliver(
   const targetFolder = folder !== undefined ? folder : await loadFolderFn();
   if (targetFolder && (await ensureWritableFn(targetFolder))) {
     if (await hasFileInFolderFn(targetFolder, name)) {
-      notifyFn(`Skipped ${name} — already in ${targetFolder.name}.`);
+      if (!quiet) notifyFn(`Skipped ${name} — already in ${targetFolder.name}.`);
       return { method: 'skipped', name, folder: targetFolder.name };
     }
     try {
       const { blob } = await fetchFileFn(job, { signal });
       await writeIntoFolderFn(targetFolder, name, blob);
-      notifyFn(`Saved ${name} to ${targetFolder.name}.`);
+      if (!quiet) notifyFn(`Saved ${name} to ${targetFolder.name}.`);
       return { method: 'folder', name, folder: targetFolder.name };
     } catch (error) {
+      if (error?.name === 'AbortError' || signal?.aborted) throw error;
       console.warn('Diaton: writing to the chosen folder failed, falling back', error);
     }
   }
@@ -273,7 +275,9 @@ export async function deliver(
     if (link) {
       const opened = openUrlFn(link);
       if (opened) {
-        notifyFn(`Opened in your browser — ${name} will land in its downloads folder.`);
+        if (!quiet) {
+          notifyFn(`Opened in your browser — ${name} will land in its downloads folder.`);
+        }
         return { method: 'browser', name };
       }
     }
@@ -283,9 +287,14 @@ export async function deliver(
   try {
     const { blob, name: saved } = await fetchFileFn(job, { signal });
     saveBlobFn(blob, saved);
-    notifyFn(`Sent ${saved} to the browser. If nothing appeared, Settings → Downloads has a link.`);
+    if (!quiet) {
+      notifyFn(
+        `Sent ${saved} to the browser. If nothing appeared, Settings → Downloads has a link.`,
+      );
+    }
     return { method: 'blob', name: saved };
   } catch (error) {
+    if (error?.name === 'AbortError' || signal?.aborted) throw error;
     notifyFn(`Kept on the bridge only: ${error.message}`, true);
     return { method: 'bridge-only', name, error };
   }
@@ -295,9 +304,13 @@ export async function deliver(
  * `needs_selection` means several Tidal versions matched (remix, live, remaster, or multiple
  * catalogue entries). Resolves with the chosen Tidal ID, or `null` if cancelled.
  */
-export function chooseCandidate(job, { expectedDurationMs = null }: any = {}) {
+export function chooseCandidate(job, { expectedDurationMs = null, signal = null }: any = {}) {
+  if (signal?.aborted) return Promise.resolve(null);
+
   return new Promise((resolve) => {
     let settled = false;
+
+    const onAbort = () => finish(null);
 
     const finish = (value) => {
       if (settled) return;
@@ -305,6 +318,7 @@ export function chooseCandidate(job, { expectedDurationMs = null }: any = {}) {
       if (typeof document !== 'undefined') {
         document.removeEventListener('keydown', onKeyDown, true);
       }
+      signal?.removeEventListener?.('abort', onAbort);
       Spicetify?.PopupModal?.hide?.();
       resolve(value);
     };
@@ -400,19 +414,40 @@ export function chooseCandidate(job, { expectedDurationMs = null }: any = {}) {
     if (typeof document !== 'undefined') {
       document.addEventListener('keydown', onKeyDown, true);
     }
+    signal?.addEventListener?.('abort', onAbort, { once: true });
     Spicetify.PopupModal.display({ title: 'Choose a version', content: container });
   });
 }
 
-async function runJob(url, { folder, metadata, signal, deliverOpts }: any = {}) {
+async function runJob(
+  url,
+  { folder, metadata, signal, deliverOpts, quiet = false, onStage }: any = {},
+) {
   const queued = await createJob(url, {
     metadata,
     format: CONFIG.downloadFormat,
     signal,
   });
-  notify(`Queued download (${String(queued.id || '').slice(0, 6)})…`);
+  const jobId = queued?.id;
+  onStage?.('Queued');
+  if (!quiet) notify(`Queued download (${String(jobId || '').slice(0, 6)})…`);
 
-  const job = await waitForJob(queued.id, { signal });
+  let job;
+  try {
+    job = await waitForJob(jobId, {
+      signal,
+      onUpdate: (update) => {
+        if (update?.status === 'queued') onStage?.('Queued');
+        else if (update?.status === 'running') onStage?.('Downloading');
+        else if (update?.status === 'needs_selection') onStage?.('Waiting for version choice');
+      },
+    });
+  } catch (error) {
+    if ((error?.name === 'AbortError' || signal?.aborted) && jobId) {
+      deleteJob(jobId, { deleteFile: false }).catch(() => {});
+    }
+    throw error;
+  }
 
   if (job.status === 'downloaded' || job.status === 'exists') {
     const quality = describeAudio(job.audio);
@@ -424,11 +459,13 @@ async function runJob(url, { folder, metadata, signal, deliverOpts }: any = {}) 
 
     // The local helper already wrote the file into the user's folder: nothing to fetch or save.
     if (job.saved_locally) {
-      notify(
-        job.status === 'exists'
-          ? `Already in your folder: ${name}`
-          : `Saved ${name}${quality ? ` (${quality})` : ''}`,
-      );
+      if (!quiet) {
+        notify(
+          job.status === 'exists'
+            ? `Already in your folder: ${name}`
+            : `Saved ${name}${quality ? ` (${quality})` : ''}`,
+        );
+      }
       return {
         outcome: job.status === 'exists' ? 'skipped' : 'saved',
         job,
@@ -436,12 +473,15 @@ async function runJob(url, { folder, metadata, signal, deliverOpts }: any = {}) 
       };
     }
 
-    notify(
-      `${job.status === 'exists' ? 'Already on bridge' : 'Ready'}: ${describeTrack(job.track)}${quality ? ` (${quality})` : ''}`,
-    );
+    if (!quiet) {
+      notify(
+        `${job.status === 'exists' ? 'Already on bridge' : 'Ready'}: ${describeTrack(job.track)}${quality ? ` (${quality})` : ''}`,
+      );
+    }
 
     if (CONFIG.saveToDevice) {
-      const delivery = await deliver(job, { folder, signal, ...deliverOpts });
+      onStage?.('Saving to folder');
+      const delivery = await deliver(job, { folder, signal, quiet, ...deliverOpts });
       return { outcome: delivery.method === 'skipped' ? 'skipped' : 'saved', job, delivery };
     }
     return { outcome: 'saved', job, delivery: { method: 'bridge-only', name: fileNameFor(job) } };
@@ -452,17 +492,41 @@ async function runJob(url, { folder, metadata, signal, deliverOpts }: any = {}) 
 
 async function downloadOne(
   uri,
-  { folder, metadata, signal, chooseCandidateFn, deliverOpts }: any = {},
+  { folder, metadata, signal, chooseCandidateFn, deliverOpts, quiet = false, onStage }: any = {},
 ) {
-  const result = await runJob(spotifyTrackUrl(uri), { folder, metadata, signal, deliverOpts });
+  const result = await runJob(spotifyTrackUrl(uri), {
+    folder,
+    metadata,
+    signal,
+    deliverOpts,
+    quiet,
+    onStage,
+  });
   if (result.outcome === 'saved' || result.outcome === 'skipped') return result.outcome;
 
   if (result.outcome === 'needs_selection') {
+    onStage?.('Waiting for version choice');
     const picker = chooseCandidateFn ?? chooseCandidate;
-    const tidalId = await picker(result.job, { expectedDurationMs: metadata?.duration_ms ?? null });
+    const tidalId = await picker(result.job, {
+      expectedDurationMs: metadata?.duration_ms ?? null,
+      signal,
+    });
+    if (signal?.aborted) {
+      if (result.job?.id) {
+        deleteJob(result.job.id, { deleteFile: false }).catch(() => {});
+      }
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
     if (tidalId == null) return 'cancelled';
 
-    const picked = await runJob(tidalTrackUrl(tidalId), { folder, metadata, signal, deliverOpts });
+    const picked = await runJob(tidalTrackUrl(tidalId), {
+      folder,
+      metadata,
+      signal,
+      deliverOpts,
+      quiet,
+      onStage,
+    });
     if (picked.outcome === 'saved' || picked.outcome === 'skipped') return picked.outcome;
 
     notify(`Download failed: ${picked.job?.error || picked.outcome}`, true);
@@ -528,74 +592,44 @@ export async function downloadTracks(
     }
   }
 
-  const execute = async () => {
-    let saved = 0;
-    let skipped = 0;
-    let failed = 0;
-    let cancelled = 0;
+  const items = uniqueUris.map((uri) => ({
+    uri,
+    metadata: buildTrackMetadata(uri, trackMetaMap),
+    folder: authorizedFolder,
+    chooseCandidateFn,
+    deliverOpts,
+  }));
 
-    for (let index = 0; index < uniqueUris.length; index += 1) {
-      if (signal?.aborted) break;
-      const uri = uniqueUris[index];
-      onProgress?.({
-        index,
-        done: index,
-        total: uniqueUris.length,
-        uri,
-        status: 'running',
-        saved,
-        skipped,
-        failed,
-        cancelled,
-      });
-
-      const metadata = buildTrackMetadata(uri, trackMetaMap);
+  return enqueueDownloadBatch(items, {
+    signal,
+    onProgress,
+    runner: async (item, { signal: itemSignal, getBatchTotal, setStage }) => {
       try {
-        const status = await downloadOne(uri, {
-          folder: authorizedFolder,
-          metadata,
-          signal,
-          chooseCandidateFn,
-          deliverOpts,
+        return await downloadOne(item.uri, {
+          folder: item.folder,
+          metadata: item.metadata,
+          signal: itemSignal,
+          chooseCandidateFn: item.chooseCandidateFn,
+          deliverOpts: item.deliverOpts,
+          quiet: getBatchTotal() > 1,
+          onStage: setStage,
         });
-        if (status === 'saved') saved += 1;
-        else if (status === 'skipped') skipped += 1;
-        else if (status === 'cancelled') cancelled += 1;
-        else failed += 1;
       } catch (error) {
-        if (error?.name === 'AbortError' || signal?.aborted) break;
-        failed += 1;
+        if (error?.name === 'AbortError' || itemSignal?.aborted) throw error;
         notify(`Download failed: ${error.message}`, true);
+        return 'failed';
       }
-
-      onProgress?.({
-        index,
-        done: index + 1,
-        total: uniqueUris.length,
-        uri,
-        status: 'done',
-        saved,
-        skipped,
-        failed,
-        cancelled,
-      });
-    }
-
-    if (uniqueUris.length > 1) {
-      const parts = [`${saved} saved`];
-      if (skipped > 0) parts.push(`${skipped} skipped`);
-      if (cancelled > 0) parts.push(`${cancelled} cancelled`);
-      if (failed > 0) parts.push(`${failed} failed`);
-      notify(`Downloads: ${parts.join(', ')} (${uniqueUris.length} total)`);
-    }
-
-    return { saved, skipped, failed, cancelled, total: uniqueUris.length };
-  };
-
-  // Serialize overlapping batches so modals and bridge jobs never clobber one another.
-  const run = batchQueue.then(execute, execute);
-  batchQueue = run.catch(() => {});
-  return run;
+    },
+    onSummary: ({ saved, skipped, failed, cancelled, total }) => {
+      if (total > 1) {
+        const parts = [`${saved} saved`];
+        if (skipped > 0) parts.push(`${skipped} skipped`);
+        if (cancelled > 0) parts.push(`${cancelled} cancelled`);
+        if (failed > 0) parts.push(`${failed} failed`);
+        notify(`Downloads: ${parts.join(', ')} (${total} total)`);
+      }
+    },
+  });
 }
 
 export function registerDownloadMenu() {
