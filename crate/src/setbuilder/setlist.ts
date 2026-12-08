@@ -1,10 +1,11 @@
 /**
  * "Order this list as a set" — actionable Set Planner in the slide-over drawer.
  *
- * Non-destructive by design: Diaton never reorders or mutates an existing playlist. It sequences
- * either the selected tracks or the full paginated playlist under one of three DJ arc presets,
- * highlights transition seams, and lets you preview, queue, save as a brand-new playlist, export
- * (M3U8 / Rekordbox XML / CSV / text), or download the set.
+ * Non-destructive by default: sequences either the selected tracks or the full paginated playlist
+ * under six DJ arc presets and compact Options (harmonic style, timed subset length, artist
+ * spacing, and mood direction), highlights transition seams, and lets you preview, queue, save as
+ * a brand-new playlist, export (M3U8 / Rekordbox XML / CSV / text), download the set, or opt into
+ * reversible in-place playlist reordering backed by an IndexedDB undo journal.
  *
  * The order is editable. A row can be moved by hand, locked where it is, or pinned as the start or
  * the end of the set. The rule that keeps this coherent: a locked or pinned track never moves

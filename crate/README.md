@@ -58,13 +58,20 @@ source longer than 2,000 tracks is read up to that many, and the panel says so. 
 ![The set builder ranking what follows the current track](img/set-builder.png)
 
 **Order this list as a set** sequences a whole playlist (or the tracks you selected) so each track
-mixes into the next, shaped as **Smooth**, **Warm-up → Peak** or **Peak → Cooldown**. The order is
-yours to change: drag a row, or press Alt+↑ / Alt+↓ on it, and the transitions are re-scored as you
-go. **Start here** and **End here** pin the ends, and **Lock in place** holds a track where it is.
-Once you have moved something Diaton leaves your order alone until you press **Re-order**, which
-works around whatever is pinned or locked. Diaton never reorders the playlist itself: the result is
-queued, saved as a new playlist or exported. Tracks Spotify has no key or BPM for cannot be placed;
-the panel says how many were left out and which.
+mixes into the next, shaped as **Smooth**, **Warm-up → Peak**, **Peak → Cooldown**, **Wave**,
+**Staircase**, or **Tempo ramp**. A collapsed **Options** bar holds harmonic style (Classic,
+Dynamic, or Tempo-first), set length (All, 30m, 60m, or 90m), artist spacing (Off, No repeats, or
+Spread), and mood direction (Dark → Bright or Bright → Dark when at least half of the tracks have
+mood data). The order is yours to change: drag a row, or press Alt+↑ / Alt+↓ on it, and the
+transitions are re-scored as you go. **Start here** and **End here** pin the ends, and **Lock in
+place** holds a track where it is. Once you have moved something Diaton leaves your order alone
+until you press **Re-order**, which works around whatever is pinned or locked. The result can be
+queued, saved as a new playlist, or exported. On editable playlists, an opt-in **Reorder this
+playlist** button applies the planned order in place after an inline confirmation (disclosing any
+unanalyzed items moving to the end), keeps track `added_at` metadata intact, supports cancelling
+mid-run, and records a local undo snapshot so **Undo reorder** can restore the previous order (or
+save it as a backup playlist if the playlist changed in the meantime). Tracks Spotify has no key or
+BPM for cannot be placed; the panel says how many were left out and which.
 
 ### Now playing and what's next
 
@@ -83,7 +90,9 @@ computer, with the key and BPM in its tags so Rekordbox and Serato pick them up,
 Spotify cannot run programs, so a small helper does the downloading. Two commands install it, and
 **Settings → Downloads** walks you through them as a checklist that ticks itself off, including a
 **Sign in to Tidal** button. You need a Tidal subscription. Everything else in Diaton works without the
-helper. The full guide is [docs/HELPER.md](docs/HELPER.md).
+helper. Multi-track downloads from the right-click menu and the set planner share one appendable
+queue with a floating `Downloading X of Y (Z left)` status pill (mirrored in the set planner footer
+while open) and a **Cancel** button. The full guide is [docs/HELPER.md](docs/HELPER.md).
 
 ![The download setup checklist in Diaton's settings](img/setup.png)
 
