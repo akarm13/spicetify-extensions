@@ -113,4 +113,11 @@ test('base and feature CSS use theme tokens for light-theme safety and define dr
   for (const cls of requiredClasses) {
     assert.ok(combined.includes(cls), `Missing required stylesheet class: ${cls}`);
   }
+
+  // Responsive Now Playing rules, drag-region protection, drawer heading, and stacked reorder bar.
+  assert.match(feature, /@container now-playing-bar-left-container \(max-width:\s*460px\)/);
+  assert.match(feature, /\.crate-np-info\s*\{[^}]*min-width:\s*64px;/s);
+  assert.match(feature, /\.crate-drawer\s*\{[^}]*-webkit-app-region:\s*no-drag;/s);
+  assert.match(feature, /\.crate-drawer__heading\s*\{[^}]*min-width:\s*0;/s);
+  assert.match(feature, /\.crate-plan__reorder-bar\s*\{[^}]*flex-direction:\s*column;/s);
 });

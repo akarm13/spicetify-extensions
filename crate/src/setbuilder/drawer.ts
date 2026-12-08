@@ -118,7 +118,7 @@ export function openDrawer({
   root.tabIndex = -1;
 
   const head = el('div', 'crate-drawer__head');
-  const titleWrap = el('div');
+  const titleWrap = el('div', 'crate-drawer__heading');
   const titleNode = el('h2', 'crate-drawer__title', title);
   titleNode.id = 'crate-drawer-title';
   root.setAttribute('aria-labelledby', titleNode.id);

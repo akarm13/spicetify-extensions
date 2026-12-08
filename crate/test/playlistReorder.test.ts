@@ -732,3 +732,167 @@ test('429 retry exhaustion and AbortSignal cancellation during retry sleep mark 
   const entryAbort = await getLatestReorderEntry('spotify:playlist:plabort');
   assert.equal(entryAbort?.status, 'interrupted');
 });
+
+test('loadPlaylistRawSnapshot detects modern xpui canEditItems and collaborative permissions', async (t) => {
+  const prevSpicetify = globalThis.Spicetify;
+  t.after(() => {
+    globalThis.Spicetify = prevSpicetify;
+  });
+
+  const rawItems = [{ uid: 'u1', uri: 'spotify:track:t1' }];
+
+  // Modern Spotify Desktop collaborative playlist (no meta.collaborative boolean).
+  globalThis.Spicetify = {
+    Platform: {
+      PlaylistAPI: {
+        getMetadata: async () => ({
+          name: 'Shared Techno',
+          isOwnedBySelf: false,
+          canEditItems: true,
+          canAdd: true,
+          canRemove: true,
+          permissions: { canCancelMembership: true },
+          collaborators: { count: 2, items: [] },
+          snapshotId: 'xpui-snap-1',
+        }),
+        getContents: async () => ({ items: rawItems, totalLength: 1 }),
+      },
+    },
+  } as any;
+
+  const collabSnap = await loadPlaylistRawSnapshot('spotify:playlist:plcollab');
+  assert.ok(collabSnap);
+  assert.equal(collabSnap.canEdit, true);
+  assert.equal(collabSnap.collaborative, true);
+
+  // Public non-editable playlist.
+  globalThis.Spicetify.Platform.PlaylistAPI.getMetadata = async () => ({
+    name: 'Public Read Only',
+    isOwnedBySelf: false,
+    canEditItems: false,
+    canAdd: false,
+    canRemove: false,
+    collaborators: { count: 0, items: [] },
+  });
+
+  const readOnlySnap = await loadPlaylistRawSnapshot('spotify:playlist:plro');
+  assert.ok(readOnlySnap);
+  assert.equal(readOnlySnap.canEdit, false);
+  assert.equal(readOnlySnap.collaborative, false);
+});
+
+test('defaultMoveTransport prefers native PlaylistAPI.move and falls back to CosmosAsync /tracks + resync', async (t) => {
+  const prevIdb = globalThis.indexedDB;
+  const prevSpicetify = globalThis.Spicetify;
+  t.after(() => {
+    idb.reset();
+    clearContextCache();
+    globalThis.indexedDB = prevIdb;
+    globalThis.Spicetify = prevSpicetify;
+  });
+
+  idb.reset();
+  globalThis.indexedDB = createFakeIndexedDB() as any;
+
+  // 1. Native PlaylistAPI.move path covering { before: 'start' }, { after: 'end' }, and { before: { uid } }.
+  const playlistUri = 'spotify:playlist:plnative';
+  let liveItems = [
+    { uid: 'u0', uri: 'spotify:track:t0', kind: 'track' },
+    { uid: 'u1', uri: 'spotify:track:t1', kind: 'track' },
+    { uid: 'u2', uri: 'spotify:track:t2', kind: 'track' },
+    { uid: 'u3', uri: 'spotify:track:t3', kind: 'track' },
+    { uid: 'u4', uri: 'spotify:track:t4', kind: 'track' },
+  ];
+  const nativeCalls: any[] = [];
+  let cosmosPutCalls = 0;
+
+  globalThis.Spicetify = {
+    CosmosAsync: {
+      put: async () => {
+        cosmosPutCalls += 1;
+        return { snapshot_id: 'unused' };
+      },
+    },
+    Platform: {
+      PlaylistAPI: {
+        move: async (uri, rows, location) => {
+          nativeCalls.push({ uri, rows, location });
+          const movingSet = new Set(rows.map((r) => r.uid));
+          const moved = rows.map((r) => liveItems.find((x) => x.uid === r.uid)!);
+          const rest = liveItems.filter((x) => !movingSet.has(x.uid));
+          if (location?.before === 'start') {
+            rest.unshift(...moved);
+          } else if (location?.after === 'end') {
+            rest.push(...moved);
+          } else if (location?.before?.uid) {
+            const idx = rest.findIndex((x) => x.uid === location.before.uid);
+            assert.ok(idx >= 0, `anchor uid ${location.before.uid} must exist`);
+            rest.splice(idx, 0, ...moved);
+          } else {
+            throw new Error('Unexpected location');
+          }
+          liveItems = rest;
+        },
+      },
+    },
+  } as any;
+
+  const targetOrder = ['u4', 'u2', 'u0', 'u3', 'u1'];
+  const applied = await reorderPlaylistInPlace(playlistUri, targetOrder, {
+    loadSnapshotFn: async () => makeSnapshot(liveItems),
+  });
+  assert.equal(applied.status, 'applied');
+  assert.equal(cosmosPutCalls, 0);
+  assert.ok(nativeCalls.length >= 2);
+  assert.equal(nativeCalls[0].uri, playlistUri);
+  assert.deepEqual(
+    liveItems.map((x) => x.uid),
+    targetOrder,
+  );
+
+  const undone = await undoPlaylistReorder(playlistUri, {
+    loadSnapshotFn: async () => makeSnapshot(liveItems),
+  });
+  assert.equal(undone.status, 'undone');
+  assert.deepEqual(
+    liveItems.map((x) => x.uid),
+    ['u0', 'u1', 'u2', 'u3', 'u4'],
+  );
+
+  // 2. Fallback to CosmosAsync.put /tracks on 404 + PlaylistAPI.resync when PlaylistAPI.move is absent.
+  const urls: string[] = [];
+  let resyncedUri = '';
+  globalThis.Spicetify = {
+    CosmosAsync: {
+      put: async (url, body) => {
+        urls.push(url);
+        if (url.endsWith('/items')) {
+          const err: any = new Error('Not Found');
+          err.status = 404;
+          throw err;
+        }
+        liveItems = applySpotifyMove(liveItems, body);
+        return { snapshot_id: 'snap-tracks-1' };
+      },
+    },
+    Platform: {
+      PlaylistAPI: {
+        resync: async (uri) => {
+          resyncedUri = uri;
+        },
+      },
+    },
+  } as any;
+
+  const fallbackRes = await reorderPlaylistInPlace(
+    'spotify:playlist:plfallback',
+    ['u4', 'u0', 'u1', 'u2', 'u3'],
+    {
+      loadSnapshotFn: async () => makeSnapshot(liveItems),
+    },
+  );
+  assert.equal(fallbackRes.status, 'applied');
+  assert.equal(urls[0], 'https://api.spotify.com/v1/playlists/plfallback/items');
+  assert.equal(urls[1], 'https://api.spotify.com/v1/playlists/plfallback/tracks');
+  assert.equal(resyncedUri, 'spotify:playlist:plfallback');
+});

@@ -1,6 +1,12 @@
 import { CONFIG, isBridgeConfigured } from '../config.ts';
 import { trackDb } from '../data/trackCache.ts';
 import { downloadTracks } from '../download/menu.ts';
+import {
+  cancelActiveDownloads,
+  getDownloadProgress,
+  setDownloadDrawerOpen,
+  subscribeDownloadProgress,
+} from '../download/progress.ts';
 import { formatBpm, formatKeyLabel } from '../music/format.ts';
 import { assessTransition, describeMove, pitchPercent } from '../music/mixing.ts';
 import { tempoFactorTag } from '../music/theory.ts';
@@ -223,10 +229,25 @@ function suggestionRow(candidate) {
 export async function openSetBuilder(anchorUri) {
   if (!anchorUri) return;
 
+  let unsubscribeDownload = null;
+  let renderFn: (() => void) | null = null;
+  let dlProgress = getDownloadProgress();
+
   const drawer = openDrawer({
     title: 'Build a set',
     subtitle: 'Reading the list…',
     body: el('p', 'crate-drawer__empty', 'Reading track list…'),
+    onClose: () => {
+      unsubscribeDownload?.();
+      unsubscribeDownload = null;
+      setDownloadDrawerOpen(false);
+    },
+  });
+
+  setDownloadDrawerOpen(true);
+  unsubscribeDownload = subscribeDownloadProgress((snapshot) => {
+    dlProgress = snapshot;
+    if (!drawer.signal.aborted && renderFn) renderFn();
   });
 
   let tracks;
@@ -277,8 +298,6 @@ export async function openSetBuilder(anchorUri) {
 
   const session = createBuilderSession(anchor, all);
   let downloading = false;
-  let downloadStatus = '';
-  let activeDlBtn = null;
 
   // Where suggestions come from. `activeSource` is the one being ranked; `chosenSource` is what the
   // picker shows, which runs ahead of it while a source waits to be loaded or is loading.
@@ -472,7 +491,6 @@ export async function openSetBuilder(anchorUri) {
   };
 
   const render = () => {
-    activeDlBtn = null;
     activeProgress = null;
     const current = session.currentAnchor();
     const trail = session.getPicked();
@@ -595,7 +613,40 @@ export async function openSetBuilder(anchorUri) {
 
     // 5. Footer outputs for the built trail. Saved playlist and exported files share one name.
     const setName = `Diaton Set (${trail[0]?.title || 'Mix'})`;
-    const footFrag = el('div');
+    const footFrag = el('div', 'crate-plan__foot');
+
+    if (dlProgress?.active) {
+      const dlBar = el('div', 'crate-plan__dl-status');
+      dlBar.setAttribute('role', 'status');
+      dlBar.setAttribute('aria-live', 'polite');
+      const dlBody = el('div', 'crate-plan__dl-body');
+      const currentIndex = Math.min(dlProgress.done + 1, Math.max(1, dlProgress.total));
+      dlBody.appendChild(
+        el(
+          'span',
+          'crate-plan__dl-counts',
+          `Downloading ${currentIndex} of ${dlProgress.total} (${dlProgress.remaining} left)`,
+        ),
+      );
+      dlBody.appendChild(
+        el(
+          'span',
+          'crate-plan__dl-detail',
+          dlProgress.currentTitle
+            ? `${dlProgress.stage} · ${dlProgress.currentTitle}`
+            : dlProgress.stage,
+        ),
+      );
+      const cancelDlBtn = el('button', 'crate-btn crate-btn--ghost crate-btn--small', 'Cancel');
+      cancelDlBtn.type = 'button';
+      cancelDlBtn.dataset.crateFocus = 'download-cancel';
+      cancelDlBtn.addEventListener('click', () => {
+        cancelActiveDownloads();
+      });
+      dlBar.append(dlBody, cancelDlBtn);
+      footFrag.appendChild(dlBar);
+    }
+
     const primaryActions = el('div', 'crate-drawer__actions');
 
     const saveBtn = el('button', 'crate-btn crate-btn--primary', 'Save as new playlist');
@@ -612,32 +663,25 @@ export async function openSetBuilder(anchorUri) {
     primaryActions.appendChild(saveBtn);
 
     if (isBridgeConfigured()) {
-      const dlBtn = el(
-        'button',
-        'crate-btn',
-        downloading ? `Downloading ${downloadStatus}` : 'Download set',
-      );
+      const dlActive = Boolean(dlProgress?.active || downloading);
+      const dlBtn = el('button', 'crate-btn', dlActive ? 'Downloading…' : 'Download set');
       dlBtn.type = 'button';
       dlBtn.dataset.crateFocus = 'download';
-      dlBtn.disabled = downloading;
-      activeDlBtn = dlBtn;
+      dlBtn.disabled = dlActive;
       dlBtn.addEventListener('click', async () => {
         downloading = true;
-        downloadStatus = `0 / ${trail.length}`;
         render();
-        await downloadTracks(
-          trail.map((t) => t.uri),
-          {
-            trackMetaMap: buildTrackMetaMap(trail),
-            onProgress: ({ done, total }: any) => {
-              downloadStatus = `${done} / ${total}`;
-              if (activeDlBtn) activeDlBtn.textContent = `Downloading ${downloadStatus}`;
+        try {
+          await downloadTracks(
+            trail.map((t) => t.uri),
+            {
+              trackMetaMap: buildTrackMetaMap(trail),
             },
-          },
-        );
-        downloading = false;
-        downloadStatus = '';
-        if (!drawer.signal.aborted) render();
+          );
+        } finally {
+          downloading = false;
+          if (!drawer.signal.aborted) render();
+        }
       });
       primaryActions.appendChild(dlBtn);
     }
@@ -647,6 +691,7 @@ export async function openSetBuilder(anchorUri) {
     drawer.setFooter(footFrag);
   };
 
+  renderFn = render;
   render();
 
   // The user's playlists are listed after the first paint, so the panel never waits on them.

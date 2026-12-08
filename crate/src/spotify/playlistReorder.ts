@@ -308,8 +308,25 @@ async function defaultMoveTransport(
     range_length: number;
     snapshot_id?: string | null;
   },
+  nativeMove?: {
+    uids: string[];
+    location: { before: 'start' } | { after: 'end' } | { before: { uid: string } };
+  } | null,
 ) {
-  const cosmos = (globalThis as any).Spicetify?.CosmosAsync;
+  const spicetify = (globalThis as any).Spicetify;
+  const playlistApi = spicetify?.Platform?.PlaylistAPI;
+  const playlistUri = `spotify:playlist:${playlistId}`;
+
+  if (nativeMove && typeof playlistApi?.move === 'function') {
+    await playlistApi.move(
+      playlistUri,
+      nativeMove.uids.map((uid) => ({ uid })),
+      nativeMove.location,
+    );
+    return { snapshot_id: body.snapshot_id ?? null };
+  }
+
+  const cosmos = spicetify?.CosmosAsync;
   if (typeof cosmos?.put !== 'function') {
     throw new Error('Spicetify.CosmosAsync.put is unavailable');
   }
@@ -321,10 +338,25 @@ async function defaultMoveTransport(
   if (body.snapshot_id != null) {
     payload.snapshot_id = body.snapshot_id;
   }
-  return cosmos.put(
-    `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/items`,
-    payload,
-  );
+
+  const encodedId = encodeURIComponent(playlistId);
+  let res: any;
+  try {
+    res = await cosmos.put(`https://api.spotify.com/v1/playlists/${encodedId}/items`, payload);
+  } catch (err: any) {
+    if (err?.status === 404) {
+      res = await cosmos.put(`https://api.spotify.com/v1/playlists/${encodedId}/tracks`, payload);
+    } else {
+      throw err;
+    }
+  }
+
+  try {
+    await playlistApi?.resync?.(playlistUri);
+  } catch {
+    // Best-effort client refresh after Web API move.
+  }
+  return res;
 }
 
 async function executeMoves(
@@ -336,10 +368,11 @@ async function executeMoves(
     insert_before: number;
   }>,
   initialSnapshotId: string | null,
-  { moveTransport, onProgress, signal }: any = {},
+  { moveTransport, onProgress, signal, initialUids }: any = {},
 ) {
-  const transport = typeof moveTransport === 'function' ? moveTransport : defaultMoveTransport;
+  const customTransport = typeof moveTransport === 'function' ? moveTransport : null;
   let currentSnapshotId = initialSnapshotId ?? null;
+  let workingUids: string[] | null = Array.isArray(initialUids) ? initialUids.slice() : null;
   let movesExecuted = 0;
 
   for (let i = 0; i < moves.length; i += 1) {
@@ -347,16 +380,31 @@ async function executeMoves(
     onProgress?.({ done: i, total: moves.length });
 
     const move = moves[i];
+    const nativeMove = workingUids
+      ? {
+          uids: move.uids,
+          location:
+            move.insert_before <= 0
+              ? ({ before: 'start' } as const)
+              : move.insert_before >= workingUids.length
+                ? ({ after: 'end' } as const)
+                : { before: { uid: workingUids[move.insert_before] } },
+        }
+      : null;
+
     let attempt = 0;
     while (true) {
       throwIfAborted(signal);
       try {
-        const res = await transport(playlistId, {
+        const body = {
           range_start: move.range_start,
           insert_before: move.insert_before,
           range_length: move.range_length,
           snapshot_id: currentSnapshotId,
-        });
+        };
+        const res = customTransport
+          ? await customTransport(playlistId, body)
+          : await defaultMoveTransport(playlistId, body, nativeMove);
         if (res?.snapshot_id != null) {
           currentSnapshotId = res.snapshot_id;
         }
@@ -372,6 +420,20 @@ async function executeMoves(
         }
         throw err;
       }
+    }
+
+    if (workingUids) {
+      const block = workingUids.slice(move.range_start, move.range_start + move.range_length);
+      const rest = [
+        ...workingUids.slice(0, move.range_start),
+        ...workingUids.slice(move.range_start + move.range_length),
+      ];
+      const dest =
+        move.insert_before > move.range_start
+          ? move.insert_before - move.range_length
+          : move.insert_before;
+      rest.splice(dest, 0, ...block);
+      workingUids = rest;
     }
 
     movesExecuted += 1;
@@ -466,7 +528,7 @@ export async function reorderPlaylistInPlace(
       playlistId,
       moves,
       snapshot.snapshotId ?? null,
-      { moveTransport, onProgress, signal },
+      { moveTransport, onProgress, signal, initialUids: currentUids },
     );
     await updateJournalEntry(playlistUri, entry.id, {
       status: 'applied',
@@ -544,7 +606,7 @@ export async function undoPlaylistReorder(
       playlistId,
       moves,
       snapshot.snapshotId ?? null,
-      { moveTransport, onProgress, signal },
+      { moveTransport, onProgress, signal, initialUids: currentUids },
     );
     await updateJournalEntry(playlistUri, entry.id, {
       status: 'undone',

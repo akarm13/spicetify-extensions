@@ -2699,3 +2699,72 @@ test('setlist.ts: drawer-open download progress syncs footer status, hides pill,
   assert.equal(getDownloadProgress().drawerOpen, false);
   void releaseRunner;
 });
+
+test('builder.ts: openSetBuilder uses wrapping footer, syncs download progress, and supports Cancel', async (t) => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+  const { document } = installGlobals(t, {
+    Spicetify: {
+      showNotification: () => {},
+      Platform: {
+        History: { location: { pathname: '/album/alb-builder-dl' } },
+        AlbumAPI: {
+          getAlbum: async () => ({
+            name: 'Builder DL Album',
+            tracks: {
+              items: [
+                { uri: 'spotify:track:bd1', name: 'One', artists: [{ name: 'A' }] },
+                { uri: 'spotify:track:bd2', name: 'Two', artists: [{ name: 'B' }] },
+              ],
+            },
+          }),
+        },
+      },
+    },
+  });
+  t.after(() => {
+    closeDrawer();
+    disposeDownloadProgress();
+    delete trackDb.bd1;
+    delete trackDb.bd2;
+  });
+  trackDb.bd1 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 124, energy: 50 };
+  trackDb.bd2 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 125, energy: 55 };
+
+  const batchPromise = enqueueDownloadBatch(
+    [
+      { uri: 'spotify:track:bd1', metadata: { title: 'One', artist: 'A' } },
+      { uri: 'spotify:track:bd2', metadata: { title: 'Two', artist: 'B' } },
+    ],
+    {
+      runner: async (_item, { signal, setStage }) => {
+        setStage('Downloading');
+        return new Promise((resolve) => {
+          signal.addEventListener('abort', () => resolve('cancelled'), { once: true });
+        });
+      },
+    },
+  );
+  await settle();
+
+  await openSetBuilder('spotify:track:bd1');
+  assert.equal(getDownloadProgress().drawerOpen, true);
+  assert.ok(
+    document.querySelector('.crate-plan__foot'),
+    'Set Builder footer should use .crate-plan__foot',
+  );
+  const footerStatus = document.querySelector('.crate-plan__dl-status');
+  assert.ok(footerStatus, 'Set Builder should render inline download progress bar');
+  assert.match(footerStatus.textContent, /Downloading 1 of 2 \(2 left\)/);
+
+  const cancelBtn = document
+    .querySelectorAll('[data-crate-focus]')
+    .find((n) => n.dataset.crateFocus === 'download-cancel');
+  assert.ok(cancelBtn);
+  cancelBtn.click();
+  const result = await batchPromise;
+  assert.equal(result.cancelled, 2);
+  assert.equal(getDownloadProgress().active, false);
+
+  closeDrawer();
+  assert.equal(getDownloadProgress().drawerOpen, false);
+});

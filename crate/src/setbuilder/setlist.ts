@@ -776,7 +776,7 @@ export function buildExportButtons(getOrder, playlistName) {
     });
   };
 
-  const m3uBtn = el('button', 'crate-btn crate-btn--ghost', 'M3U8');
+  const m3uBtn = el('button', 'crate-btn crate-btn--ghost crate-btn--small', 'M3U8');
   m3uBtn.type = 'button';
   m3uBtn.dataset.crateFocus = 'export:m3u8';
   exportWithFiles(
@@ -786,7 +786,7 @@ export function buildExportButtons(getOrder, playlistName) {
     'audio/x-mpegurl;charset=utf-8',
   );
 
-  const xmlBtn = el('button', 'crate-btn crate-btn--ghost', 'Rekordbox XML');
+  const xmlBtn = el('button', 'crate-btn crate-btn--ghost crate-btn--small', 'Rekordbox XML');
   xmlBtn.type = 'button';
   xmlBtn.dataset.crateFocus = 'export:xml';
   exportWithFiles(
@@ -796,7 +796,7 @@ export function buildExportButtons(getOrder, playlistName) {
     'application/xml;charset=utf-8',
   );
 
-  const csvBtn = el('button', 'crate-btn crate-btn--ghost', 'CSV');
+  const csvBtn = el('button', 'crate-btn crate-btn--ghost crate-btn--small', 'CSV');
   csvBtn.type = 'button';
   csvBtn.dataset.crateFocus = 'export:csv';
   csvBtn.addEventListener('click', () => {
@@ -807,7 +807,7 @@ export function buildExportButtons(getOrder, playlistName) {
     );
   });
 
-  const copyBtn = el('button', 'crate-btn crate-btn--ghost', 'Copy text');
+  const copyBtn = el('button', 'crate-btn crate-btn--ghost crate-btn--small', 'Copy text');
   copyBtn.type = 'button';
   copyBtn.dataset.crateFocus = 'export:text';
   copyBtn.addEventListener('click', async () => {
@@ -1203,7 +1203,7 @@ export async function openSetPlanner(uris) {
       el(
         'p',
         'crate-picker__hint',
-        'Drag a track to move it, or focus it and press Alt+↑ or Alt+↓. Lock a track to keep it where it is when the set is re-ordered.',
+        'Drag or press Alt+↑ / Alt+↓ to move · lock tracks to hold their slot.',
       ),
     );
 
@@ -1479,7 +1479,9 @@ export async function openSetPlanner(uris) {
         cancelMoveBtn.addEventListener('click', () => {
           reorderAbortController?.abort(new DOMException('Cancelled by user', 'AbortError'));
         });
-        bar.appendChild(cancelMoveBtn);
+        const barActions = el('div', 'crate-plan__reorder-actions');
+        barActions.appendChild(cancelMoveBtn);
+        bar.appendChild(barActions);
         footFrag.appendChild(bar);
       } else if (confirmingReorder && reorderEligibility.ok) {
         const bar = el('div', 'crate-plan__reorder-bar');
@@ -1497,11 +1499,7 @@ export async function openSetPlanner(uris) {
           ),
         );
         const barActions = el('div', 'crate-plan__reorder-actions');
-        const confirmBtn = el(
-          'button',
-          'crate-btn crate-btn--primary crate-btn--small',
-          'Confirm reorder',
-        );
+        const confirmBtn = el('button', 'crate-btn crate-btn--small', 'Confirm reorder');
         confirmBtn.type = 'button';
         confirmBtn.dataset.crateFocus = 'reorder-confirm';
         confirmBtn.addEventListener('click', async () => {
@@ -1654,7 +1652,9 @@ export async function openSetPlanner(uris) {
             if (!drawer.signal.aborted) render();
           }
         });
-        bar.appendChild(undoBtn);
+        const barActions = el('div', 'crate-plan__reorder-actions');
+        barActions.appendChild(undoBtn);
+        bar.appendChild(barActions);
         footFrag.appendChild(bar);
       }
     }
@@ -1691,7 +1691,7 @@ export async function openSetPlanner(uris) {
       );
       reorderPlaylistBtn.type = 'button';
       reorderPlaylistBtn.dataset.crateFocus = 'reorder-playlist';
-      reorderPlaylistBtn.disabled = !reorderEligibility.ok || reorderRunning;
+      reorderPlaylistBtn.disabled = !reorderEligibility.ok || reorderRunning || confirmingReorder;
       if (!reorderEligibility.ok && reorderEligibility.reason) {
         reorderPlaylistBtn.title = reorderEligibility.reason;
       }

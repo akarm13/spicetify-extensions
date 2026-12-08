@@ -158,6 +158,8 @@ export function featureCss() {
     display: flex;
     align-items: center;
     gap: 0;
+    min-width: 0;
+    max-width: 100%;
     padding: var(--crate-s1) var(--crate-s3) var(--crate-s1) var(--crate-s1);
     border-radius: var(--crate-r-md);
     background-color: var(--crate-surface-card);
@@ -166,8 +168,8 @@ export function featureCss() {
   /* The text block takes the slack, which pushes Diaton's values to the card's right edge while
      keeping artwork and text together on the left. */
   .crate-np-info {
-    flex: 1 1 auto;
-    min-width: 0;
+    flex: 1 1 88px;
+    min-width: 64px;
   }
   .crate-np-info > * {
     min-width: 0;
@@ -182,14 +184,15 @@ export function featureCss() {
     display: inline-flex;
     align-items: center;
     gap: var(--crate-s2);
-    flex: 0 0 auto;
-    margin-inline-start: var(--crate-s4);
-    margin-inline-end: var(--crate-s3);
+    flex: 0 1 auto;
+    min-width: 0;
+    margin-inline-start: var(--crate-s2);
+    margin-inline-end: var(--crate-s2);
     font-family: var(--crate-font);
   }
   .crate-np--left {
     margin-inline-start: var(--crate-s2);
-    margin-inline-end: var(--crate-s3);
+    margin-inline-end: var(--crate-s2);
   }
   .crate-np-native-hidden {
     display: none !important;
@@ -264,6 +267,36 @@ export function featureCss() {
     color: var(--crate-muted);
     white-space: nowrap;
   }
+  @container now-playing-bar-left-container (max-width: 460px) {
+    .crate-nextup__word {
+      display: none;
+    }
+  }
+  @container now-playing-bar-left-container (max-width: 370px) {
+    .crate-np__meta {
+      display: none;
+    }
+  }
+  @container now-playing-bar-left-container (max-width: 300px) {
+    .crate-nextup {
+      display: none;
+    }
+  }
+  @media (max-width: 1480px) {
+    .crate-nextup__word {
+      display: none;
+    }
+  }
+  @media (max-width: 1180px) {
+    .crate-np__meta {
+      display: none;
+    }
+  }
+  @media (max-width: 960px) {
+    .crate-nextup {
+      display: none;
+    }
+  }
 
   /* --- compatible-key filter ------------------------------------------------ */
 
@@ -294,6 +327,7 @@ export function featureCss() {
     top: 0;
     left: 0;
     z-index: var(--crate-z-popover);
+    -webkit-app-region: no-drag;
     box-sizing: border-box;
     width: max-content;
     min-width: var(--crate-popover-min-w);
@@ -845,6 +879,8 @@ export function featureCss() {
     display: flex;
     flex-direction: column;
     box-sizing: border-box;
+    overflow-x: hidden;
+    -webkit-app-region: no-drag;
     background: var(--crate-surface);
     color: var(--crate-text);
     border-left: 1px solid var(--crate-border);
@@ -873,6 +909,10 @@ export function featureCss() {
     padding: var(--crate-s4);
     border-bottom: 1px solid var(--crate-border);
     flex: 0 0 auto;
+  }
+  .crate-drawer__heading {
+    flex: 1 1 auto;
+    min-width: 0;
   }
   .crate-drawer__title {
     margin: 0;
@@ -1317,7 +1357,7 @@ export function featureCss() {
     display: flex;
     flex-direction: column;
     gap: var(--crate-s2);
-    padding: var(--crate-s3);
+    padding: var(--crate-s2) var(--crate-s3);
     border: 1px solid var(--crate-border);
     border-radius: var(--crate-r-md);
     background: var(--crate-surface-card);
@@ -1346,7 +1386,7 @@ export function featureCss() {
     background: var(--crate-surface-segmented);
   }
   .crate-plan__seg-btn {
-    flex: 1 1 0;
+    flex: 1 1 auto;
     min-width: 0;
     min-height: var(--crate-btn-h-sm);
     padding: 0 var(--crate-s2);
@@ -1398,11 +1438,28 @@ export function featureCss() {
     width: 100%;
   }
   .crate-plan__foot > .crate-drawer__actions {
+    display: flex;
     flex-wrap: wrap;
+    align-items: center;
+    gap: var(--crate-s2);
+    width: 100%;
   }
-  .crate-plan__reorder-bar,
+  .crate-plan__reorder-bar {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--crate-s2);
+    padding: var(--crate-s2) var(--crate-s3);
+    border: 1px solid var(--crate-border);
+    border-radius: var(--crate-r-md);
+    background: var(--crate-surface-field);
+    color: var(--crate-text);
+    font-size: var(--crate-fs-body);
+    line-height: 1.4;
+  }
   .crate-plan__dl-status {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: var(--crate-s2);
@@ -1416,13 +1473,13 @@ export function featureCss() {
   }
   .crate-plan__reorder-text {
     min-width: 0;
-    flex: 1 1 auto;
   }
   .crate-plan__reorder-actions {
-    display: inline-flex;
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: var(--crate-s1);
-    flex: 0 0 auto;
+    justify-content: flex-end;
+    gap: var(--crate-s2);
   }
   .crate-plan__dl-body {
     display: flex;
@@ -1452,6 +1509,7 @@ export function featureCss() {
     right: var(--crate-s4);
     bottom: var(--crate-pill-bottom);
     z-index: var(--crate-z-pill);
+    -webkit-app-region: no-drag;
     display: flex;
     align-items: center;
     gap: var(--crate-s3);

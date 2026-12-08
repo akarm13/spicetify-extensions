@@ -509,11 +509,21 @@ export async function loadPlaylistRawSnapshot(playlistUri, { signal }: any = {})
     Number.isFinite(reportedTotal) ? reportedTotal : 0,
     Number.isFinite(meta?.totalLength) ? meta.totalLength : 0,
   );
-  const canEdit = Boolean(
-    (meta?.canAdd ?? true) &&
-    (meta?.canRemove ?? true) &&
-    (meta?.isOwnedBySelf || meta?.collaborative),
+  const isCollaborative = Boolean(
+    meta?.collaborative ||
+    meta?.isCollaborative ||
+    meta?.permissions?.canCancelMembership ||
+    (meta?.collaborators?.count ?? 0) > 1 ||
+    ((meta?.collaborators?.count ?? 0) > 0 && !meta?.isOwnedBySelf),
   );
+  const canEdit =
+    typeof meta?.canEditItems === 'boolean'
+      ? Boolean(meta.canEditItems && (meta?.canAdd ?? true) && (meta?.canRemove ?? true))
+      : Boolean(
+          (meta?.canAdd ?? true) &&
+          (meta?.canRemove ?? true) &&
+          (meta?.isOwnedBySelf || isCollaborative),
+        );
   const snapshotId = meta?.snapshotId ?? contentsSnapshotId ?? null;
 
   return {
@@ -523,7 +533,7 @@ export async function loadPlaylistRawSnapshot(playlistUri, { signal }: any = {})
     loadedCount: items.length,
     renderedOnly: false,
     canEdit,
-    collaborative: Boolean(meta?.collaborative),
+    collaborative: isCollaborative,
     snapshotId,
     hasDuplicateTrackUris,
   };
