@@ -55,9 +55,29 @@ export function tryOptional(label, fn) {
   }
 }
 
-/** Skip startup if a newer version of Diaton is already active in this window. */
-export function shouldSkipStartup(incomingVersion: string, activeVersion?: string): boolean {
-  return Boolean(activeVersion && compareVersions(incomingVersion, activeVersion) < 0);
+const SCRIPT_SOURCE: 'local' | 'remote' =
+  typeof document !== 'undefined' &&
+  /^https?:\/\//i.test(String((document.currentScript as HTMLScriptElement | null)?.src || ''))
+    ? 'remote'
+    : 'local';
+
+/**
+ * Skip startup if a newer version of Diaton is already active, or if a remote Marketplace copy
+ * matches an already-running local install (preventing a redundant dispose/remount flash).
+ */
+export function shouldSkipStartup(
+  incomingVersion: string,
+  activeVersion?: string,
+  {
+    incomingSource = 'local',
+    activeSource = 'local',
+  }: { incomingSource?: 'local' | 'remote'; activeSource?: 'local' | 'remote' } = {},
+): boolean {
+  if (!activeVersion) return false;
+  const cmp = compareVersions(incomingVersion, activeVersion);
+  if (cmp < 0) return true;
+  if (cmp === 0 && activeSource === 'local' && incomingSource === 'remote') return true;
+  return false;
 }
 
 export default async function crate() {
@@ -77,7 +97,12 @@ export default async function crate() {
 }
 
 async function start() {
-  if (shouldSkipStartup(VERSION, window.__crateVersion)) {
+  if (
+    shouldSkipStartup(VERSION, window.__crateVersion, {
+      incomingSource: SCRIPT_SOURCE,
+      activeSource: window.__crateSource,
+    })
+  ) {
     return;
   }
 
@@ -88,6 +113,7 @@ async function start() {
     } catch {}
   }
   window.__crateVersion = VERSION;
+  window.__crateSource = SCRIPT_SOURCE;
 
   const disposers = [];
   const registerDispose = (fn) => {
@@ -280,6 +306,7 @@ async function start() {
 
   window.__crateDispose = () => {
     delete window.__crateVersion;
+    delete window.__crateSource;
     cancelTrackInfoQueue();
     disposeDownloadProgress();
     disposeKeyPopover();

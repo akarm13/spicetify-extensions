@@ -13,6 +13,7 @@ import {
   getNegativeMiss,
   hasActiveNegativeMiss,
   idb,
+  initTrackDb,
   isNegativeExpired,
   migrateLegacyIdb,
   migrateLocalStorage,
@@ -483,4 +484,54 @@ test('dom el() helper builds element with className and textContent', (t) => {
 
   const node = el('span', 'crate-pill', '8A');
   assert.deepEqual(node, { tagName: 'SPAN', className: 'crate-pill', textContent: '8A' });
+});
+
+test('initTrackDb preloads cached IndexedDB tracks and unexpired misses into memory on startup', async (t) => {
+  const prevIdb = globalThis.indexedDB;
+  const prevSpicetify = globalThis.Spicetify;
+  t.after(async () => {
+    await clearAllCache();
+    idb.reset();
+    globalThis.indexedDB = prevIdb;
+    globalThis.Spicetify = prevSpicetify;
+  });
+
+  idb.reset();
+  await clearAllCache();
+  globalThis.Spicetify = { LocalStorage: { get: () => null, remove: () => {} } };
+
+  const now = Date.now();
+  const rows = new Map([
+    [
+      'pre1',
+      {
+        id: 'pre1',
+        val: {
+          v: CACHE_SCHEMA_VERSION,
+          source: 'audio-attributes-v2',
+          key: 2,
+          mode: 0,
+          tempo: 128,
+        },
+      },
+    ],
+    ['negPre', { id: 'negPre', val: { v: CACHE_SCHEMA_VERSION, source: 'none', fetchedAt: now } }],
+  ]);
+  globalThis.indexedDB = createFakeIndexedDB({
+    databases: {
+      [DB_NAME]: {
+        tracks: { keyPath: 'id', rows },
+        meta: {
+          keyPath: 'key',
+          rows: new Map([['migrated-dj-info-idb', { key: 'migrated-dj-info-idb', done: true }]]),
+        },
+      },
+    },
+  });
+
+  await initTrackDb();
+  assert.equal(trackDb.pre1?.key, 2);
+  assert.equal(trackDb.pre1?.mode, 0);
+  assert.equal(trackDb.pre1?.tempo, 128);
+  assert.equal(hasActiveNegativeMiss('negPre', now + 1000), true);
 });

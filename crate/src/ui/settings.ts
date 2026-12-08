@@ -939,7 +939,7 @@ export function openSettings({ section: focus = null }: any = {}) {
     resetRow(),
   );
 
-  Spicetify.PopupModal.display({ title: 'Diaton', content: container });
+  Spicetify.PopupModal.display({ title: `Diaton v${VERSION}`, content: container });
   if (focus === 'downloads') {
     setTimeout(() => downloadsHeading.scrollIntoView?.({ block: 'start' }), 0);
   }

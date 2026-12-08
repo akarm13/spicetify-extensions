@@ -239,13 +239,24 @@ function mountCellInRow(cell: HTMLElement, trailingCell: HTMLElement, isHeader: 
   if (!rowGrid) return;
 
   if (CONFIG.separateColumn) {
-    const anchor = findTrailingAnchor(rowGrid, cell);
-    cell.classList.add('crateSeparateCol');
-    cell.setAttribute('role', isHeader ? 'columnheader' : 'gridcell');
-    cell.style.cssText = '';
+    // Anchor directly before trailingCell (.main-trackList-rowSectionEnd) when it is a child of
+    // rowGrid so full-width Mix rows appended after duration never displace Diaton's column.
+    const anchor =
+      trailingCell !== cell && trailingCell.parentElement === rowGrid
+        ? trailingCell
+        : findTrailingAnchor(rowGrid, cell);
+    const wasSeparate = cell.classList.contains('crateSeparateCol');
+    if (!wasSeparate) {
+      cell.classList.add('crateSeparateCol');
+      cell.style.cssText = '';
+    }
+    const role = isHeader ? 'columnheader' : 'gridcell';
+    if (cell.getAttribute('role') !== role) {
+      cell.setAttribute('role', role);
+    }
     const px = `${effectiveColumnWidth(CONFIG.columnWidth)}px`;
-    cell.style.width = px;
-    cell.style.minWidth = px;
+    if (cell.style.width !== px) cell.style.width = px;
+    if (cell.style.minWidth !== px) cell.style.minWidth = px;
     if (anchor && (cell.parentElement !== rowGrid || cell.nextElementSibling !== anchor)) {
       rowGrid.insertBefore(cell, anchor);
     }
@@ -254,7 +265,10 @@ function mountCellInRow(cell: HTMLElement, trailingCell: HTMLElement, isHeader: 
 
   cell.classList.remove('crateSeparateCol');
   cell.removeAttribute('role');
-  cell.style.cssText = isHeader ? DOCKED_HEADER_CSS : DOCKED_CELL_CSS;
+  const dockedCss = isHeader ? DOCKED_HEADER_CSS : DOCKED_CELL_CSS;
+  if (cell.style.cssText !== dockedCss) {
+    cell.style.cssText = dockedCss;
+  }
   if (trailingCell.firstElementChild !== cell) {
     trailingCell.insertBefore(cell, trailingCell.firstChild);
   }
@@ -278,7 +292,7 @@ function buildHeaderText(headerRow: Element, title: string, extraClass: string) 
   return span;
 }
 
-function ensureHeaderCell(headerRow: Element) {
+function ensureHeaderCell(headerRow: Element, { syncGrid = true }: any = {}) {
   const trailing = GridCoordinator.getRowInsertionPoint(headerRow, true);
   if (!trailing) return;
   trailing.classList.add('diaton-end-cell');
@@ -290,10 +304,10 @@ function ensureHeaderCell(headerRow: Element) {
   }
   attachResizeGrip(col);
   mountCellInRow(col, trailing, true);
-  GridCoordinator.syncRowGrid(headerRow, true);
+  if (syncGrid) GridCoordinator.syncRowGrid(headerRow, true);
 }
 
-function ensureRowCell(trackRow: Element): HTMLElement | null {
+function ensureRowCell(trackRow: Element, { syncGrid = true }: any = {}): HTMLElement | null {
   const trailing = GridCoordinator.getRowInsertionPoint(trackRow, false);
   if (!trailing) return null;
   trailing.classList.add('diaton-end-cell');
@@ -301,7 +315,7 @@ function ensureRowCell(trackRow: Element): HTMLElement | null {
   let cell = trackRow.querySelector<HTMLElement>('.crateCell');
   if (!cell) cell = el('div', 'crateCell');
   mountCellInRow(cell, trailing, false);
-  GridCoordinator.syncRowGrid(trackRow, false);
+  if (syncGrid) GridCoordinator.syncRowGrid(trackRow, false);
   return cell;
 }
 
@@ -368,7 +382,11 @@ export function renderCell(info, showBpm, { trackUri = '' }: any = {}) {
   return container;
 }
 
-export function addInfoToTrack(track, isRecommendation: any = false) {
+export function addInfoToTrack(
+  track,
+  isRecommendation: any = false,
+  { syncGrid = true }: any = {},
+) {
   if (!track || GridCoordinator.isInsideSearchBarDropdown(track)) return;
 
   if (!isRecommendation) {
@@ -413,7 +431,7 @@ export function addInfoToTrack(track, isRecommendation: any = false) {
   if (!isRecommendation && isTooNarrow()) return;
 
   track.dataset.crateUri = trackUri;
-  const cell = ensureRowCell(track);
+  const cell = ensureRowCell(track, { syncGrid });
 
   const id = trackUri.split(':')[2];
   const info = trackDb[id];
@@ -427,7 +445,7 @@ export function addInfoToTrack(track, isRecommendation: any = false) {
       track.dataset.crateQueued = id;
       enqueueTrackLookup?.(id, track);
     }
-    GridCoordinator.scheduleFit();
+    if (syncGrid) GridCoordinator.scheduleFit();
     return;
   }
 
@@ -440,7 +458,7 @@ export function addInfoToTrack(track, isRecommendation: any = false) {
 
   const sig = buildRenderSig(id, info, { mixing });
   if (hasCell && track.dataset.crateVer === sig) {
-    GridCoordinator.scheduleFit();
+    if (syncGrid) GridCoordinator.scheduleFit();
     return;
   }
   track.dataset.crateVer = sig;
@@ -451,7 +469,7 @@ export function addInfoToTrack(track, isRecommendation: any = false) {
   }
 
   applyFilterToRow(track);
-  GridCoordinator.scheduleFit();
+  if (syncGrid) GridCoordinator.scheduleFit();
 }
 
 const ROOT_SELECTORS = [
@@ -499,17 +517,30 @@ export function updateTracklist(tracklist: Element | null, rowObserver: Intersec
     return;
   }
 
+  const headers = [];
   for (const header of GridCoordinator.getAllHeaderRows()) {
-    if (tracklist.contains(header)) ensureHeaderCell(header);
+    if (tracklist.contains(header)) {
+      ensureHeaderCell(header, { syncGrid: false });
+      headers.push(header);
+    }
   }
 
-  refreshFilter();
+  const filter = getFilterState();
+  if (
+    filter.code ||
+    filter.matchNowPlaying ||
+    tracklist.querySelector('.crate-dimmed, .crateHeaderCol[data-filter-active="true"]')
+  ) {
+    refreshFilter();
+  }
 
+  const rowsToSync = [];
   for (const row of GridCoordinator.getAllTrackRows()) {
     if (!tracklist.contains(row)) continue;
     const recommended = row.closest('[data-testid="recommended-track"]') !== null;
     if (recommended && !CONFIG.recommendations) continue;
 
+    const hasCellNode = row.querySelector('.crateCell') !== null;
     const rendered = row.querySelector('.crate-info') !== null;
     const uri = getRowTrackUri(row);
     const id = uri && uri.includes('track') ? uri.split(':')[2] : null;
@@ -520,15 +551,30 @@ export function updateTracklist(tracklist: Element | null, rowObserver: Intersec
       delete row.dataset.crateSkip;
     }
 
+    const cachedInfo = id ? trackDb[id] : null;
+    if (
+      hasCellNode &&
+      rendered &&
+      id &&
+      cachedInfo &&
+      row.dataset.crateUri === uri &&
+      row.dataset.crateVer === buildRenderSig(id, cachedInfo, { mixing: mixingHidesBpm })
+    ) {
+      rowsToSync.push(row);
+      continue;
+    }
+
     // Reserve the column slot and stamp the grid template synchronously before paint so newly
     // virtualized rows never shift columns or wrap onto a second line while scrolling.
-    if (id && trackDb[id]) {
-      addInfoToTrack(row, recommended);
+    if (id && cachedInfo) {
+      addInfoToTrack(row, recommended, { syncGrid: false });
+      rowsToSync.push(row);
       continue;
     }
 
     if (id) {
-      ensureRowCell(row);
+      ensureRowCell(row, { syncGrid: false });
+      rowsToSync.push(row);
     }
 
     if (!rendered && id) {
@@ -550,7 +596,8 @@ export function updateTracklist(tracklist: Element | null, rowObserver: Intersec
     }
   }
 
-  GridCoordinator.scheduleFit();
+  for (const header of headers) GridCoordinator.syncRowGrid(header, true);
+  for (const row of rowsToSync) GridCoordinator.syncRowGrid(row, false);
 }
 
 export function updateRecommendations(section: Element | null, rowObserver: IntersectionObserver) {

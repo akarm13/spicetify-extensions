@@ -442,6 +442,51 @@ export const idb = {
       return false;
     }
   },
+  preload: async () => {
+    const db = await ensureDb();
+    if (!db || !db.objectStoreNames.contains(TRACKS_STORE)) return 0;
+    try {
+      const records: any[] = await new Promise((resolve) => {
+        const transaction = db.transaction([TRACKS_STORE], 'readonly');
+        const store = transaction.objectStore(TRACKS_STORE);
+        if (typeof store.getAll !== 'function') {
+          resolve([]);
+          return;
+        }
+        const request = store.getAll();
+        request.onsuccess = () => resolve(request.result || []);
+        request.onerror = () => resolve([]);
+        transaction.onabort = () => resolve([]);
+      });
+      const now = Date.now();
+      let loaded = 0;
+      for (const item of records) {
+        const id = item?.id;
+        const val = item?.val;
+        if (!id || !val || typeof val !== 'object') continue;
+        if (isNegativeMiss(val)) {
+          if (
+            !isNegativeExpired(val, now) &&
+            negativeMap.size < maxMemoryEntries &&
+            !negativeMap.has(id) &&
+            !memoryMap.has(id)
+          ) {
+            touchLru(negativeMap, id, val);
+          }
+          continue;
+        }
+        if (memoryMap.size < maxMemoryEntries && !memoryMap.has(id)) {
+          negativeMap.delete(id);
+          touchLru(memoryMap, id, val);
+          loaded += 1;
+        }
+      }
+      return loaded;
+    } catch (error) {
+      console.warn('Diaton: IndexedDB preload failed', error);
+      return 0;
+    }
+  },
 };
 
 /** One-time migration from legacy `'dj-info-idb'` into `'crate-tracks'`. */
@@ -605,6 +650,7 @@ export function initTrackDb() {
   cleanupOldStorage();
   return idb
     .init()
+    .then(() => idb.preload())
     .then(() => migrateLegacyIdb())
     .then(() => migrateLocalStorage())
     .catch((error) => {

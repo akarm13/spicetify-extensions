@@ -585,3 +585,158 @@ test('GridCoordinator.syncRowGrid stamps newly mounted rows synchronously from c
   assert.equal(row2.style.getPropertyValue('grid-template-columns'), template1);
   assert.equal(row2.getAttribute('data-diaton-layout'), row1.getAttribute('data-diaton-layout'));
 });
+
+test('addInfoToTrack mounts .crateCell before .main-trackList-rowSectionEnd without wiping style.cssText on repeat renders', async (t) => {
+  const prevDoc = globalThis.document;
+  t.after(() => {
+    delete trackDb.mixrow1;
+    config.resetConfig({ keepBridge: false });
+    resetColumnState();
+    globalThis.document = prevDoc;
+  });
+
+  function makeDomNode(tag: string, cls = '') {
+    const classes = new Set(cls ? cls.split(/\s+/).filter(Boolean) : []);
+    const attrs = new Map<string, string>();
+    const styles = new Map<string, string>();
+    let cssTextWrites = 0;
+    let cssTextVal = '';
+    const node: any = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children: [] as any[],
+      dataset: {} as Record<string, string>,
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+        contains: (c: string) => classes.has(c),
+        toggle: (c: string, force?: boolean) => (force ? classes.add(c) : classes.delete(c)),
+      },
+      get className() {
+        return [...classes].join(' ');
+      },
+      set className(v: string) {
+        classes.clear();
+        String(v || '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .forEach((c) => classes.add(c));
+      },
+      style: {
+        width: '',
+        minWidth: '',
+        get cssText() {
+          return cssTextVal;
+        },
+        set cssText(v: string) {
+          cssTextWrites += 1;
+          cssTextVal = v;
+        },
+        setProperty: (k: string, v: string) => styles.set(k, v),
+        getPropertyValue: (k: string) => styles.get(k) ?? '',
+        removeProperty: (k: string) => styles.delete(k),
+      },
+      getCssTextWrites: () => cssTextWrites,
+      get childElementCount() {
+        return node.children.length;
+      },
+      get lastElementChild() {
+        return node.children[node.children.length - 1] ?? null;
+      },
+      get nextElementSibling() {
+        const siblings = node.parentElement?.children ?? [];
+        return siblings[siblings.indexOf(node) + 1] ?? null;
+      },
+      get firstElementChild() {
+        return node.children[0] ?? null;
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      appendChild(child: any) {
+        child.parentElement = node;
+        node.children.push(child);
+        return child;
+      },
+      insertBefore(newNode: any, refNode: any) {
+        if (newNode.parentElement) {
+          newNode.parentElement.children = newNode.parentElement.children.filter(
+            (c: any) => c !== newNode,
+          );
+        }
+        newNode.parentElement = node;
+        const idx = node.children.indexOf(refNode);
+        if (idx === -1) node.children.push(newNode);
+        else node.children.splice(idx, 0, newNode);
+        return newNode;
+      },
+      matches(sel: string) {
+        return sel.split(',').some((raw) => {
+          const s = raw.trim();
+          if (s === 'main') return node.tagName === 'MAIN';
+          if (s === '.main-trackList-rowSectionEnd')
+            return classes.has('main-trackList-rowSectionEnd');
+          if (s === '.crateCell') return classes.has('crateCell');
+          return false;
+        });
+      },
+      closest(sel: string) {
+        let cur: any = node;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel: string) {
+        const out: any[] = [];
+        for (const c of node.children) {
+          if (c.matches(sel)) out.push(c);
+          out.push(...c.querySelectorAll(sel));
+        }
+        return out;
+      },
+      querySelector(sel: string) {
+        return node.querySelectorAll(sel)[0] ?? null;
+      },
+    };
+    return node;
+  }
+
+  const main = makeDomNode('main');
+  const rowGrid = makeDomNode('div', 'main-trackList-trackListRowGrid');
+  rowGrid.setAttribute('data-uri', 'spotify:track:mixrow1');
+  const firstCell = makeDomNode('div');
+  const endCell = makeDomNode('div', 'main-trackList-rowSectionEnd');
+  const trailingMixBar = makeDomNode('div', 'main-trackList-rowFullWidthCell');
+  rowGrid.appendChild(firstCell);
+  rowGrid.appendChild(endCell);
+  rowGrid.appendChild(trailingMixBar);
+  main.appendChild(rowGrid);
+
+  globalThis.document = {
+    createElement: (tag: string) => makeDomNode(tag),
+    querySelector: (sel: string) => (sel === 'main' ? main : null),
+    querySelectorAll: () => [],
+  } as any;
+
+  config.CONFIG.playlist = true;
+  config.CONFIG.separateColumn = true;
+  config.CONFIG.columnWidth = 170;
+  trackDb.mixrow1 = { v: 6, source: 'audio-attributes-v2', key: 2, mode: 0, tempo: 128 };
+
+  addInfoToTrack(rowGrid, false, { syncGrid: false });
+  const cell = rowGrid.querySelector('.crateCell');
+  assert.ok(cell);
+  assert.equal(
+    cell.nextElementSibling,
+    endCell,
+    'must insert directly before rowSectionEnd, not after it',
+  );
+  const writesAfterMount = cell.getCssTextWrites();
+
+  // Repeat call on the already-mounted row must not wipe style.cssText.
+  addInfoToTrack(rowGrid, false, { syncGrid: false });
+  assert.equal(cell.getCssTextWrites(), writesAfterMount);
+});
