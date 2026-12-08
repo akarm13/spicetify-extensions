@@ -2,13 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  HARMONIC_STYLE_WEIGHTS,
   artistPenalty,
+  estimateSetDurationMs,
   fixedSlots,
   orderSet,
   pairScore,
   primaryArtist,
   scoreOrder,
   scoreSeams,
+  selectAndOrderSubset,
   sequenceTracks,
   toCandidate,
 } from '../src/setbuilder/sequencer.ts';
@@ -74,6 +77,7 @@ test('toCandidate excludes keyless and non-positive tempo tracks', () => {
     camelot: '8A',
     tempo: 124,
     energy: 72,
+    valence: null,
     time_signature: 4,
   });
 });
@@ -704,4 +708,347 @@ test('the same primary artist back to back is penalised, not banned', () => {
     chain.map((item) => item.id),
     ['x1', 'y1', 'x2'],
   );
+});
+
+// --- Phase 3: new arcs, harmonic styles, windowed spacing, mood, subsets ------
+
+test('toCandidate preserves finite valence and HARMONIC_STYLE_WEIGHTS exports exact presets', () => {
+  const withValence = toCandidate(
+    { uri: 'spotify:track:v1', id: 'v1', title: 'Bright', artist: 'DJ' },
+    { key: 9, mode: 0, tempo: 126, energy: 80, valence: 64, time_signature: 4 },
+  );
+  assert.equal(withValence.valence, 64);
+
+  const badValence = toCandidate(
+    { uri: 'spotify:track:v2', id: 'v2', title: 'NoVal', artist: 'DJ' },
+    { key: 9, mode: 0, tempo: 126, energy: 80, valence: NaN },
+  );
+  assert.equal(badValence.valence, null);
+
+  assert.deepEqual(HARMONIC_STYLE_WEIGHTS, {
+    classic: { key: 0.6, tempo: 0.25, energy: 0.15 },
+    dynamic: { key: 0.5, tempo: 0.3, energy: 0.2 },
+    'tempo-first': { key: 0.2, tempo: 0.6, energy: 0.2 },
+  });
+});
+
+test('new arcs (wave, staircase, tempo-ramp) shape energy and BPM trajectories deterministically', () => {
+  // 20 tracks spanning low to high energy & BPM in compatible keys so arc shapes are unambiguous.
+  const ladder = Array.from({ length: 20 }, (_, i) =>
+    track(i % 2 === 0 ? '8A' : '9A', 118 + i * 1.2, `l${i}`, Math.round(10 + (i / 19) * 85), {
+      valence: Math.round(15 + (i / 19) * 75),
+    }),
+  );
+  const meanEnergy = (slice) => slice.reduce((sum, t) => sum + t.energy, 0) / slice.length;
+
+  // Wave: early first peak > mid-set valley, main peak in final quarter > valley and > opener.
+  const wave = orderSet(ladder, { arc: 'wave' });
+  assert.deepEqual(uris(orderSet(ladder, { arc: 'wave' })), uris(wave), 'wave deterministic');
+  const firstPeak = meanEnergy(wave.slice(6, 9));
+  const valley = meanEnergy(wave.slice(10, 13));
+  const mainPeak = meanEnergy(wave.slice(15, 18));
+  assert.ok(firstPeak > valley, `wave first peak (${firstPeak}) should exceed valley (${valley})`);
+  assert.ok(mainPeak > valley, `wave main peak (${mainPeak}) should exceed valley (${valley})`);
+  assert.ok(
+    mainPeak > wave[0].energy,
+    `wave main peak (${mainPeak}) should exceed opener (${wave[0].energy})`,
+  );
+
+  // Staircase: four ascending plateaus across equal quarters.
+  const stair = orderSet(ladder, { arc: 'staircase' });
+  assert.deepEqual(
+    uris(orderSet(ladder, { arc: 'staircase' })),
+    uris(stair),
+    'staircase deterministic',
+  );
+  const q1 = meanEnergy(stair.slice(0, 5));
+  const q2 = meanEnergy(stair.slice(5, 10));
+  const q3 = meanEnergy(stair.slice(10, 15));
+  const q4 = meanEnergy(stair.slice(15, 20));
+  assert.ok(
+    q1 < q2 && q2 < q3 && q3 < q4,
+    `staircase quarters should ascend: ${q1}, ${q2}, ${q3}, ${q4}`,
+  );
+
+  // Tempo ramp: monotonic upward BPM drift and 1% backward tolerance.
+  const scrambledBpm = [
+    track('8A', 136, 'b1', 40),
+    track('8A', 120, 'b2', 90),
+    track('8A', 132, 'b3', 30),
+    track('8A', 124, 'b4', 80),
+    track('8A', 128, 'b5', 50),
+    track('8A', 140, 'b6', 20),
+  ];
+  const ramp = orderSet(scrambledBpm, { arc: 'tempo-ramp' });
+  assert.deepEqual(uris(orderSet(scrambledBpm, { arc: 'tempo-ramp' })), uris(ramp));
+  assert.ok(ramp[0].tempo <= ramp.at(-1).tempo, 'tempo-ramp should climb from low to high BPM');
+  for (let i = 1; i < ramp.length; i += 1) {
+    assert.ok(
+      ramp[i].tempo >= ramp[i - 1].tempo * 0.99,
+      `tempo-ramp seam ${i}: ${ramp[i - 1].tempo} -> ${ramp[i].tempo}`,
+    );
+  }
+
+  // Exact 1% backward tolerance check on scoreOrder:
+  // 100 -> 99.2 is within 1% (>= 99.0), 100 -> 95.0 exceeds 1% and incurs the 0.15 seam deduction.
+  const slightDip = scoreOrder([track('8A', 100, 's1', 50), track('8A', 99.2, 's2', 50)], {
+    arc: 'tempo-ramp',
+  });
+  const steepDip = scoreOrder([track('8A', 100, 's1', 50), track('8A', 95.0, 's2', 50)], {
+    arc: 'tempo-ramp',
+  });
+  assert.ok(
+    slightDip - steepDip > 0.08,
+    `steep BPM drop should be penalized (${slightDip} vs ${steepDip})`,
+  );
+});
+
+test('harmonicStyle presets change transition priorities cleanly', () => {
+  // From 8A @ 124 BPM:
+  // - `keyMatch`: same key (8A) but +9% BPM (135.2)
+  // - `tempoMatch`: tritone key (2A) but exact 124 BPM
+  const opener = track('8A', 124, 'open', 50);
+  const keyMatch = track('8A', 135.2, 'keyMatch', 50);
+  const tempoMatch = track('2A', 124, 'tempoMatch', 50);
+
+  const classicOrder = orderSet([opener, keyMatch, tempoMatch], {
+    startUri: opener.uri,
+    harmonicStyle: 'classic',
+  });
+  const tempoFirstOrder = orderSet([opener, keyMatch, tempoMatch], {
+    startUri: opener.uri,
+    harmonicStyle: 'tempo-first',
+  });
+  assert.equal(classicOrder[1].id, 'keyMatch', 'classic prefers key continuity over tempo');
+  assert.equal(tempoFirstOrder[1].id, 'tempoMatch', 'tempo-first prefers tight BPM over key');
+
+  // Dynamic style lifts +2 / +7 / directional mood switch on upward slopes compared to classic.
+  const buildPair = [track('8A', 124, 'd1', 40), track('11B', 124, 'd2', 60)];
+  const classicScore = scoreOrder(buildPair, { arc: 'warmup-peak', harmonicStyle: 'classic' });
+  const dynamicScore = scoreOrder(buildPair, { arc: 'warmup-peak', harmonicStyle: 'dynamic' });
+  assert.ok(
+    dynamicScore > classicScore,
+    `dynamic (${dynamicScore}) should boost directional mood switch over classic (${classicScore})`,
+  );
+});
+
+test('pin and lock invariance holds across all 6 arcs including wave, staircase, and tempo-ramp', () => {
+  const allArcs = ['smooth', 'warmup-peak', 'peak-cooldown', 'wave', 'staircase', 'tempo-ramp'];
+  const pool = randomSet(24, 42, { artists: 6 });
+  const startUri = pool[3].uri;
+  const endUri = pool[19].uri;
+  const fixed = [
+    { uri: pool[7].uri, index: 5 },
+    { uri: pool[12].uri, index: 14 },
+  ];
+
+  for (const arc of allArcs) {
+    const ordered = orderSet(pool, {
+      arc,
+      artistWindow: 4,
+      constraints: { startUri, endUri, fixed },
+    });
+    assert.equal(ordered[0].uri, startUri, `${arc}: start pin`);
+    assert.equal(ordered.at(-1).uri, endUri, `${arc}: end pin`);
+    assert.equal(ordered[5].uri, pool[7].uri, `${arc}: lock @5`);
+    assert.equal(ordered[14].uri, pool[12].uri, `${arc}: lock @14`);
+    assert.deepEqual(uris(ordered).sort(), uris(pool).sort(), `${arc}: permutation`);
+  }
+});
+
+test('optimize() is strictly monotonic under W = 4 artist spacing and adapts W_a on 7x/5x fixtures', () => {
+  const allArcs = ['smooth', 'warmup-peak', 'peak-cooldown', 'wave', 'staircase', 'tempo-ramp'];
+
+  // 50-track Bawkaro-like fixture: 7 tracks by Artist A, 5 by Artist B, 38 unique artists.
+  const bawkaro = Array.from({ length: 50 }, (_, i) => {
+    const artist = i < 7 ? 'Thomas Schumacher' : i < 12 ? 'A.D.H.S.' : `Artist ${i}`;
+    return {
+      ...track(i % 2 === 0 ? '8A' : '9A', 132 + (i % 5), `bk${i}`, 60 + (i % 35), {
+        valence: 30 + (i % 50),
+      }),
+      artist,
+    };
+  });
+
+  for (const arc of allArcs) {
+    const opts = { arc, artistWindow: 4 };
+    const single = orderSet(bawkaro, { ...opts, starts: 1 });
+    const multi = orderSet(bawkaro, opts);
+    assert.ok(
+      scoreOrder(single, opts) >= scoreOrder(bawkaro, opts) - 1e-12,
+      `${arc} W=4: single start should not degrade input`,
+    );
+    assert.ok(
+      scoreOrder(multi, opts) >= scoreOrder(single, opts) - 1e-12,
+      `${arc} W=4: multi-start should match or beat single start`,
+    );
+  }
+
+  // Under W = 4 on the 50-track fixture, W_a = min(4, floor(50/7)-1) = 4, so repeated artists
+  // should be spread well beyond back-to-back.
+  const spreadOrder = orderSet(bawkaro, { arc: 'smooth', artistWindow: 4 });
+  const tsPositions = spreadOrder
+    .map((t, idx) => (t.artist === 'Thomas Schumacher' ? idx : -1))
+    .filter((idx) => idx >= 0);
+  let minGap = Infinity;
+  for (let i = 1; i < tsPositions.length; i += 1) {
+    minGap = Math.min(minGap, tsPositions[i] - tsPositions[i - 1]);
+  }
+  assert.ok(minGap >= 3, `expected Thomas Schumacher tracks spread with gap >= 3, got ${minGap}`);
+
+  // Dense 14-track fixture with 7x Artist A: W_a = min(4, floor(14/7) - 1) = 1.
+  // Alternating A, B, A, B... has distance 2 between A's, so it must incur zero penalty under W=4!
+  const dense = Array.from({ length: 14 }, (_, i) => ({
+    ...track('8A', 128, `dn${i}`, 50),
+    artist: i % 2 === 0 ? 'Heavy Artist' : `Other ${i}`,
+  }));
+  const scoreW4 = scoreOrder(dense, { arc: 'smooth', artistWindow: 4 });
+  const scoreW0 = scoreOrder(dense, { arc: 'smooth', artistWindow: 0 });
+  assert.ok(
+    Math.abs(scoreW4 - scoreW0) < 1e-12,
+    `adaptive W_a=1 should not penalize alternating 7/14 fixture (${scoreW4} vs ${scoreW0})`,
+  );
+});
+
+test('Mood Journey disables below 50% valence coverage and steers dark/bright journeys at >= 50%', () => {
+  // 4 of 10 tracks (40% < 50%) have valence: moodDirection must be ignored.
+  const sparseValence = Array.from({ length: 10 }, (_, i) =>
+    track('8A', 124, `sv${i}`, 50, { valence: i < 4 ? i * 30 : null }),
+  );
+  assert.equal(
+    scoreOrder(sparseValence, { arc: 'smooth', moodDirection: 'dark-to-bright' }),
+    scoreOrder(sparseValence, { arc: 'smooth', moodDirection: 'off' }),
+  );
+  assert.deepEqual(
+    uris(orderSet(sparseValence, { arc: 'smooth', moodDirection: 'dark-to-bright' })),
+    uris(orderSet(sparseValence, { arc: 'smooth', moodDirection: 'off' })),
+  );
+
+  // 8 of 10 tracks (80% >= 50%) have valence: dark-to-bright ascends, bright-to-dark descends.
+  const richValence = Array.from({ length: 10 }, (_, i) =>
+    track('8A', 124, `rv${i}`, 50, { valence: i < 8 ? 10 + i * 12 : null }),
+  );
+  const darkToBright = orderSet(richValence, { arc: 'smooth', moodDirection: 'dark-to-bright' });
+  const brightToDark = orderSet(richValence, { arc: 'smooth', moodDirection: 'bright-to-dark' });
+
+  const avgValence = (list) => {
+    const vals = list.map((t) => t.valence).filter((v) => v !== null);
+    return vals.reduce((a, b) => a + b, 0) / vals.length;
+  };
+  assert.ok(
+    avgValence(darkToBright.slice(5)) > avgValence(darkToBright.slice(0, 5)),
+    'dark-to-bright should place brighter tracks in the second half',
+  );
+  assert.ok(
+    avgValence(brightToDark.slice(0, 5)) > avgValence(brightToDark.slice(5)),
+    'bright-to-dark should place brighter tracks in the first half',
+  );
+});
+
+test('estimateSetDurationMs and selectAndOrderSubset handle timed subsets, proportional locks, and over-budget floor', () => {
+  // Overlap subtraction: >=300s -> -30s, >=210s -> -20s, <210s -> -10s, floor 90s, fallback 210s->190s.
+  assert.equal(
+    estimateSetDurationMs([
+      { duration_ms: 360_000 }, // 330_000
+      { duration_ms: 240_000 }, // 220_000
+      { duration_ms: 150_000 }, // 140_000
+      { duration_ms: 60_000 }, // 90_000 floor
+      {}, // 210_000 fallback - 20_000 = 190_000
+    ]),
+    330_000 + 220_000 + 140_000 + 90_000 + 190_000,
+  );
+
+  // 30-track crate (~95 minutes effective) -> extract 30m subset with start pin, end pin, and interior lock.
+  const crate30 = Array.from({ length: 30 }, (_, i) =>
+    track(i % 2 === 0 ? '8A' : '9A', 124 + (i % 4), `sub${i}`, 30 + (i % 60), {
+      duration_ms: 210_000, // 190_000 effective each (~3.17m)
+    }),
+  );
+  const startUri = crate30[2].uri;
+  const endUri = crate30[27].uri;
+  const lockedMid = crate30[15].uri;
+
+  const res = selectAndOrderSubset(crate30, {
+    targetMinutes: 30,
+    arc: 'wave',
+    artistWindow: 1,
+    constraints: {
+      startUri,
+      endUri,
+      fixed: [{ uri: lockedMid, index: 15 }],
+    },
+  });
+
+  assert.equal(res.overBudgetFloor, false);
+  assert.equal(res.order.length + res.excluded.length, crate30.length);
+  assert.equal(new Set([...uris(res.order), ...uris(res.excluded)]).size, crate30.length);
+  assert.equal(res.order[0].uri, startUri, 'start pin stays at slot 0');
+  assert.equal(res.order.at(-1).uri, endUri, 'end pin stays at slot K - 1');
+
+  const k = res.order.length;
+  const expectedLockSlot = 1 + Math.round((15 / (crate30.length - 1)) * Math.max(0, k - 3));
+  assert.equal(
+    res.order[expectedLockSlot].uri,
+    lockedMid,
+    `interior lock should scale proportionally to slot ${expectedLockSlot}`,
+  );
+
+  const estMs = estimateSetDurationMs(res.order);
+  assert.ok(
+    Math.abs(estMs - 30 * 60_000) <= 210_000,
+    `30m subset runtime ${(estMs / 60_000).toFixed(1)}m should land near 30m`,
+  );
+
+  // Deterministic across repeated runs.
+  const res2 = selectAndOrderSubset(crate30, {
+    targetMinutes: 30,
+    arc: 'wave',
+    artistWindow: 1,
+    constraints: { startUri, endUri, fixed: [{ uri: lockedMid, index: 15 }] },
+  });
+  assert.deepEqual(uris(res2.order), uris(res.order));
+
+  // Over-budget floor: 4 held tracks of 5.5m effective each (~22m) targeting 15m -> keep all 4 held.
+  const longTracks = Array.from(
+    { length: 10 },
+    (_, i) => track('8A', 126, `lg${i}`, 50, { duration_ms: 360_000 }), // 330_000 effective (5.5m)
+  );
+  const floorRes = selectAndOrderSubset(longTracks, {
+    targetMinutes: 15,
+    constraints: {
+      startUri: longTracks[0].uri,
+      endUri: longTracks[9].uri,
+      fixed: [
+        { uri: longTracks[3].uri, index: 3 },
+        { uri: longTracks[6].uri, index: 6 },
+      ],
+    },
+  });
+  assert.equal(floorRes.overBudgetFloor, true);
+  assert.equal(floorRes.order.length, 4);
+  assert.equal(floorRes.excluded.length, 6);
+  assert.equal(floorRes.order[0].uri, longTracks[0].uri);
+  assert.equal(floorRes.order[3].uri, longTracks[9].uri);
+});
+
+test('MEMO_TABLE_MAX_TRACKS = 2048 sparse Map fallback handles N = 2049 cleanly', () => {
+  const big = randomSet(2049, 99, { artists: 500 });
+  const ordered = orderSet(big, { arc: 'smooth', starts: 1 });
+  assert.equal(ordered.length, 2049);
+  assert.equal(new Set(uris(ordered)).size, 2049);
+});
+
+test('N = 500 completes under 300 ms across smooth, wave, and tempo-ramp with W = 4', () => {
+  const tracks500 = randomSet(500, 13, { artists: 40 });
+  for (const arc of ['smooth', 'wave', 'tempo-ramp']) {
+    const started = performance.now();
+    const ordered = orderSet(tracks500, { arc, artistWindow: 4 });
+    const elapsed = performance.now() - started;
+    assert.equal(ordered.length, 500);
+    assert.equal(new Set(uris(ordered)).size, 500);
+    assert.ok(
+      elapsed < 300,
+      `${arc} W=4 for N=500 took ${elapsed.toFixed(1)} ms (budget < 300 ms)`,
+    );
+  }
 });

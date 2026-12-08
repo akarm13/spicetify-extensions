@@ -108,8 +108,9 @@ function isParallelMoodSwitch(a, b, cw) {
 /**
  * How good a harmonic pairing is, 0..1, for ranking rather than filtering.
  *
- * Same key beats relative beats ±1 beats ±2 energy moves beats diagonal ±1 beats parallel major/minor
- * mood switch beats diagonal ±2 beats +7 semitone boost; tritone sits at the bottom.
+ * Same key beats relative beats ±1 beats ±2 energy moves beats preferred asymmetric diagonal
+ * (B→A +1, A→B −1) beats parallel major/minor mood switch beats reverse diagonal beats diagonal ±2
+ * beats +7 semitone boost; tritone sits at the bottom.
  */
 export function mixScore(fromCode, toCode) {
   return keyFitOf(parse(fromCode), parse(toCode));
@@ -126,8 +127,14 @@ function keyFitOf(a, b) {
   if (diff === 0) return 0.9;
   if (sameLetter && diff === 1) return 0.85;
   if (sameLetter && diff === 2) return 0.7;
-  if (!sameLetter && diff === 1) return 0.6;
+  if (
+    (a.letter === 'B' && b.letter === 'A' && cw === 1) ||
+    (a.letter === 'A' && b.letter === 'B' && cw === 11)
+  ) {
+    return 0.65;
+  }
   if (isParallelMoodSwitch(a, b, cw)) return 0.55;
+  if (!sameLetter && diff === 1) return 0.48;
   if (!sameLetter && diff === 2) return 0.45;
   if (sameLetter && cw === 7) return 0.35;
   if (diff === 3) return 0.3;
@@ -159,7 +166,7 @@ function tempoScore(fromTempo, toTempo, { pitchWindow = 6, maxPitch = 10 }: any 
   return Math.max(0, Math.min(1, score));
 }
 
-function harmonicBiasBonus(a, b, bias) {
+export function harmonicBiasBonus(a, b, bias) {
   if (bias !== 'build' && bias !== 'cooldown') return 0;
   if (!a || !b || a.letter !== b.letter) return 0;
 
@@ -169,7 +176,7 @@ function harmonicBiasBonus(a, b, bias) {
   return 0;
 }
 
-function energyScore(fromEnergy, toEnergy, bias) {
+export function energyScore(fromEnergy, toEnergy, bias) {
   if (
     typeof fromEnergy !== 'number' ||
     !Number.isFinite(fromEnergy) ||
@@ -212,6 +219,28 @@ export function prepareTrack(track) {
     tempo: track?.tempo,
     energy: track?.energy,
     meter: meterOf(track),
+  };
+}
+
+/**
+ * Position-invariant pair components for two tracks already passed through `prepareTrack`.
+ * Lets the sequencer cache key, tempo, and meter fits once per pair and recombine them under
+ * different harmonic styles and arc slopes.
+ */
+export function scoreComponents(
+  fromPrepared,
+  toPrepared,
+  { pitchWindow = 6, maxPitch = 10 }: any = {},
+) {
+  return {
+    keyBase: keyFitOf(fromPrepared.key, toPrepared.key),
+    tempo: tempoScore(fromPrepared.tempo, toPrepared.tempo, { pitchWindow, maxPitch }),
+    meterPenalty:
+      fromPrepared.meter !== null &&
+      toPrepared.meter !== null &&
+      fromPrepared.meter !== toPrepared.meter
+        ? TIME_SIGNATURE_PENALTY
+        : 0,
   };
 }
 

@@ -5,11 +5,14 @@ import {
   assessTransition,
   describeMove,
   effectiveTempoRatio,
+  energyScore,
+  harmonicBiasBonus,
   mixScore,
   mixableSet,
   mixesWith,
   pitchPercent,
   prepareTrack,
+  scoreComponents,
   scorePrepared,
   suggestScore,
   transitionWord,
@@ -36,14 +39,22 @@ test('mixScore orders DJ harmonic moves cleanly', () => {
   const relative = mixScore('12B', '12A');
   const adjacent = mixScore('12B', '11B');
   const energy = mixScore('12B', '2B');
-  const diagonal = mixScore('12B', '11A');
+  const preferredDiagBA = mixScore('12B', '1A');
+  const preferredDiagAB = mixScore('1A', '12B');
   const moodSwitch = mixScore('8A', '11B');
+  const reverseDiagBA = mixScore('12B', '11A');
+  const reverseDiagAB = mixScore('11A', '12B');
   const semitone = mixScore('8A', '3A');
   const tritone = mixScore('12B', '6A');
 
   assert.equal(same, 1);
+  assert.equal(preferredDiagBA, 0.65);
+  assert.equal(preferredDiagAB, 0.65);
+  assert.equal(reverseDiagBA, 0.48);
+  assert.equal(reverseDiagAB, 0.48);
   assert.ok(same > relative && relative > adjacent && adjacent > energy);
-  assert.ok(energy > diagonal && diagonal > moodSwitch && moodSwitch > semitone);
+  assert.ok(energy > preferredDiagBA && preferredDiagBA > moodSwitch);
+  assert.ok(moodSwitch > reverseDiagBA && reverseDiagBA > semitone);
   assert.ok(semitone > tritone);
   assert.equal(mixScore('08A', '8A'), 1);
 });
@@ -330,5 +341,40 @@ test('scorePrepared on prepared tracks is suggestScore on the tracks', () => {
         );
       }
     }
+  }
+});
+
+test('scoreComponents, harmonicBiasBonus, and energyScore match scorePrepared', () => {
+  const a = prepareTrack({ camelot: '8A', tempo: 124, energy: 50, time_signature: 4 });
+  const b = prepareTrack({ camelot: '9A', tempo: 126, energy: 65, time_signature: 3 });
+  const c = prepareTrack({ camelot: '12B', tempo: 124, energy: 50, time_signature: 4 });
+  const d = prepareTrack({ camelot: '1A', tempo: 124, energy: 50, time_signature: 4 });
+  const e = prepareTrack({ camelot: '11A', tempo: 124, energy: 50, time_signature: 4 });
+
+  const ab = scoreComponents(a, b);
+  assert.equal(ab.keyBase, 0.85);
+  assert.ok(ab.tempo > 0.8 && ab.tempo < 1);
+  assert.equal(ab.meterPenalty, 0.12);
+
+  // Preferred vs reverse diagonal in scoreComponents.
+  assert.equal(scoreComponents(c, d).keyBase, 0.65);
+  assert.equal(scoreComponents(c, e).keyBase, 0.48);
+  assert.equal(scoreComponents(c, d).meterPenalty, 0);
+
+  // harmonicBiasBonus and energyScore exports.
+  assert.equal(harmonicBiasBonus(a.key, b.key, 'build'), 0.04);
+  assert.equal(harmonicBiasBonus(a.key, b.key, 'cooldown'), 0);
+  assert.equal(harmonicBiasBonus(a.key, b.key, 'steady'), 0);
+  assert.ok(energyScore(50, 60, 'build') === 1);
+  assert.ok(energyScore(50, 40, 'cooldown') === 1);
+  assert.ok(energyScore(50, 50, 'steady') === 1);
+  assert.equal(energyScore(null, 50, 'steady'), 0.5);
+
+  // Recombining components with SUGGESTION_WEIGHTS reproduces scorePrepared.
+  for (const bias of ['steady', 'build', 'cooldown']) {
+    const key = Math.min(1, ab.keyBase + harmonicBiasBonus(a.key, b.key, bias));
+    const energy = energyScore(a.energy, b.energy, bias);
+    const combined = Math.max(0, key * 0.6 + ab.tempo * 0.25 + energy * 0.15 - ab.meterPenalty);
+    assert.ok(Math.abs(combined - scorePrepared(a, b, { bias })) < 1e-12);
   }
 });
