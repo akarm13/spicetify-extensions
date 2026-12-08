@@ -28,7 +28,9 @@ import { clearFilter, initKeyFilter } from './tracklist/filter.ts';
 import { registerSetBuilderMenu } from './setbuilder/builder.ts';
 import { registerSetlistMenu } from './setbuilder/setlist.ts';
 import { clearContextCache } from './spotify/contextTracks.ts';
+import { compareVersions } from './spotify/bridge.ts';
 import { MENU_ICON } from './ui/icon.ts';
+import { VERSION } from './version.ts';
 
 /**
  * Everything startup dereferences. Spicetify fills its globals in one at a time, so `Platform`
@@ -53,6 +55,11 @@ export function tryOptional(label, fn) {
   }
 }
 
+/** Skip startup if a newer version of Diaton is already active in this window. */
+export function shouldSkipStartup(incomingVersion: string, activeVersion?: string): boolean {
+  return Boolean(activeVersion && compareVersions(incomingVersion, activeVersion) < 0);
+}
+
 export default async function crate() {
   while (!startupApisReady()) {
     await new Promise((resolve) => setTimeout(resolve, 500));
@@ -70,12 +77,17 @@ export default async function crate() {
 }
 
 async function start() {
+  if (shouldSkipStartup(VERSION, window.__crateVersion)) {
+    return;
+  }
+
   // Clean up any prior instance on hot-reload so observers and listeners never stack.
   if (typeof window.__crateDispose === 'function') {
     try {
       window.__crateDispose();
     } catch {}
   }
+  window.__crateVersion = VERSION;
 
   const disposers = [];
   const registerDispose = (fn) => {
@@ -207,6 +219,7 @@ async function start() {
   registerDispose(() => bodyObserver.disconnect());
 
   window.__crateDispose = () => {
+    delete window.__crateVersion;
     cancelTrackInfoQueue();
     disposeDownloadProgress();
     disposeKeyPopover();
