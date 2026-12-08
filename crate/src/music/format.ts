@@ -5,7 +5,15 @@
  * share one guarded implementation and never render `0 bpm`, `NaN bpm`, `E undefined`, or `dB NaN`.
  */
 
-import { UNKNOWN, camelotFromKey, isValidKey, keyName, tempoReadings } from './theory.ts';
+import {
+  UNKNOWN,
+  camelotFromKey,
+  classifyKeyReadings,
+  classifyTempoReadings,
+  isValidKey,
+  keyName,
+  tempoReadings,
+} from './theory.ts';
 
 const SHARP_NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
 
@@ -52,6 +60,66 @@ export function formatBpm(tempo, { showHalfDouble = false }: any = {}) {
     return `${reading.bpm} (${reading.alternate.bpm}) BPM`;
   }
   return `${reading.bpm} BPM`;
+}
+
+/**
+ * A tempo as the popover and the CSV export write it: one decimal when the stored value has one
+ * ("127.6"), a whole number otherwise ("128", never "128.0"). `''` for anything `formatBpm` would
+ * also refuse, so the two can never disagree about whether a track has a tempo.
+ */
+export function formatTempoValue(tempo) {
+  if (typeof tempo !== 'number' || !Number.isFinite(tempo) || tempo <= 0) return '';
+  const { bpm } = tempoReadings(tempo, { precise: true });
+  return bpm ? String(bpm) : '';
+}
+
+/**
+ * What the popover says about how far to trust a key, from the two readings a record holds.
+ *
+ * `text` is the line about the key and is always there: the popover never shows a key without
+ * saying what stands behind it. `tempoText` is a second line, present only when the other analysis
+ * reads the tempo differently. The other key is written the way the track rows write keys, so it
+ * follows the same Key and Camelot settings; with both off it is still named, by its code.
+ */
+export function describeKeyConfidence(info, { showKey = true, showCamelot = true }: any = {}) {
+  const keyClass = classifyKeyReadings(info?.key, info?.mode, info?.altKey, info?.altMode);
+  const tempoClass = classifyTempoReadings(info?.tempo, info?.altTempo);
+
+  const other =
+    keyClass === 'single'
+      ? ''
+      : formatKeyLabel(info.altKey, info.altMode, {
+          showKey,
+          showCamelot: showCamelot || !showKey,
+        });
+
+  let text;
+  if (keyClass === 'same') {
+    text = "Spotify's two analyses agree on this key · still an estimate";
+  } else if (keyClass === 'relative') {
+    const relation = info.altMode === 0 ? 'minor' : 'major';
+    text = `Spotify's other analysis says ${other}: the relative ${relation}, same notes`;
+  } else if (keyClass === 'fifth') {
+    text = `Spotify's other analysis says ${other}, a fifth away: a common mix-up, trust your ears`;
+  } else if (keyClass === 'other') {
+    text = `Spotify's other analysis says ${other}: treat this key as uncertain`;
+  } else {
+    const which =
+      info?.keySource === 'attributes'
+        ? "Spotify's mixing data"
+        : info?.keySource === 'features'
+          ? "Spotify's older analysis"
+          : "one of Spotify's analyses";
+    text = `Only ${which} has a key for this track · still an estimate`;
+  }
+
+  let tempoText = '';
+  if (tempoClass === 'double' || tempoClass === 'half' || tempoClass === 'other') {
+    const reading = tempoClass === 'other' ? '' : `, ${tempoClass}-time`;
+    tempoText = `The other analysis reads the tempo as ${formatTempoValue(info.altTempo)} BPM${reading}`;
+  }
+
+  return { keyClass, tempoClass, text, tempoText };
 }
 
 function isFiniteNum(value) {

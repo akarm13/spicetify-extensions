@@ -5,7 +5,7 @@ import { getRowTrackUri } from './rows.ts';
 import { camelotFromKey, keyName } from '../music/theory.ts';
 import { formatBpm, formatKeyLabel, formatMetaStats } from '../music/format.ts';
 import { el } from '../utils/dom.ts';
-import { createChip } from '../ui/chip.ts';
+import { UNCERTAIN_KEY_LABEL, createChip, keyIsUncertain } from '../ui/chip.ts';
 import { GridCoordinator } from './grid.ts';
 import { applyFilterToRow, getFilterState, refreshFilter } from './filter.ts';
 
@@ -101,6 +101,9 @@ export function buildRenderSig(id, info, { mixing = mixingHidesBpm }: any = {}) 
     info?.key ?? '',
     info?.mode ?? '',
     info?.tempo ?? '',
+    // The second reading of the key decides whether the badge carries its "?" mark.
+    info?.altKey ?? '',
+    info?.altMode ?? '',
     info?.popularity ?? '',
     info?.release_date ?? '',
     info?.v ?? '',
@@ -307,6 +310,8 @@ export function renderCell(info, showBpm, { trackUri = '' }: any = {}) {
     });
     const filter = getFilterState();
     const pressed = Boolean(!filter.matchNowPlaying && camelot && filter.code === camelot);
+    const uncertain = Boolean(camelot) && keyIsUncertain(info);
+    const spoken = camelot ? `${keyName(info.key, info.mode)} (${camelot})` : undefined;
     // Hue only when the Camelot notation is actually shown; otherwise a neutral badge.
     const chip = createChip(CONFIG.camelot && camelot ? camelot : '', label, {
       interactive: Boolean(camelot),
@@ -315,7 +320,8 @@ export function renderCell(info, showBpm, { trackUri = '' }: any = {}) {
       tempo: info.tempo,
       source: info.source || info.keySource || 'audio-features',
       uri: trackUri,
-      ariaLabel: camelot ? `${keyName(info.key, info.mode)} (${camelot})` : undefined,
+      uncertain,
+      ariaLabel: uncertain ? `${spoken}, ${UNCERTAIN_KEY_LABEL}` : spoken,
     });
     top.appendChild(chip);
   }

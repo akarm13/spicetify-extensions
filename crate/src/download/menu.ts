@@ -6,6 +6,7 @@ import {
   fetchFile,
   fileNameFor,
   helperStatus,
+  helperVersionMessage,
   isLocalHelper,
   signedUrl,
   spotifyTrackUrl,
@@ -29,11 +30,15 @@ import { ensureWritable, hasFileInFolder, loadFolder, writeIntoFolder } from './
 const HELPER_READY_TTL_MS = 60_000;
 
 let lastReady = 0;
+let warnedOutdated = false;
 
 /**
  * True when the helper answers and has everything it needs. A failure opens the setup checklist in
  * settings, so a right-click Download always leads somewhere useful. A pass is remembered briefly,
  * so a batch does not re-check before every track.
+ *
+ * A helper older than this version of Diaton needs still downloads, so it passes; the user is told
+ * once per session that it is out of date and where to update it.
  */
 export async function ensureHelperReady({
   statusFn = helperStatus,
@@ -45,9 +50,13 @@ export async function ensureHelperReady({
   const status = await statusFn();
   if (status.ready) {
     lastReady = now();
+    if (status.outdated && !warnedOutdated) {
+      warnedOutdated = true;
+      notifyFn(helperVersionMessage(status.version, { local: status.local, short: true }), true);
+    }
     return true;
   }
-  const missing = status.steps.find((step) => !step.ok);
+  const missing = status.steps.find((step) => !step.ok && !step.advisory);
   notifyFn(
     status.reachable
       ? `Downloads need one more step: ${missing?.label ?? 'setup'}`
@@ -62,6 +71,11 @@ export async function ensureHelperReady({
 
 export function forgetHelperReady() {
   lastReady = 0;
+}
+
+/** Let the out-of-date notice show again. For tests: a session shows it once. */
+export function forgetHelperVersionNotice() {
+  warnedOutdated = false;
 }
 
 let batchQueue: Promise<any> = Promise.resolve();

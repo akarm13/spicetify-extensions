@@ -5,7 +5,9 @@
  */
 
 // 4: key and tempo now come from AUDIO_ATTRIBUTES_V2 first, so v3 records re-resolve once.
-export const CACHE_SCHEMA_VERSION = 4;
+// 5: the reading that lost is kept (`altKey`, `altMode`, `altTempo`) and tempo is stored to one
+// decimal, so v4 records re-resolve once. Until they have, an old record is still shown as it is.
+export const CACHE_SCHEMA_VERSION = 5;
 export const NEGATIVE_TTL_MS = 24 * 60 * 60 * 1000;
 export const MAX_MEMORY_ENTRIES = 5000;
 export const DB_NAME = 'crate-tracks';
@@ -25,10 +27,14 @@ function roundOneDecimal(value) {
   return Number.isFinite(n) ? Math.round(10 * n) / 10 : null;
 }
 
-function roundTempo(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0
-    ? Math.round(value)
-    : null;
+/**
+ * Tempo as it is stored: one decimal place, or null when there is none. 127.6 and 128 are different
+ * places on a pitch fader, so the whole number is a display choice and not what is kept.
+ */
+export function roundTempo(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  const rounded = Math.round(value * 10) / 10;
+  return rounded > 0 ? rounded : null;
 }
 
 function extractYear(releaseDate) {

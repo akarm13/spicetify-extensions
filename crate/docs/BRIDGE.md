@@ -145,6 +145,38 @@ of origins. If you hit a CORS error, run `location.origin` in Spotify DevTools, 
 4. Optionally turn on **Also save to this device**, choose a **Downloads folder** (File System Access
    API), and pick **FLAC** or CDJ-safe **AIFF**.
 
+## Updating
+
+Diaton updates itself through the Spicetify Marketplace; the bridge only changes when you update it
+on its host. The bridge reports its version in `/health`, and when it is older than the Diaton
+talking to it, **Settings → Downloads** shows a **Bridge up to date** step and the first download of
+a session says so. Downloads keep working in the meantime; what you miss are the download fixes in
+that release.
+
+Get the code for the release that matches your Diaton (its version is in the step, and releases are
+tagged `v<version>`), then rebuild or copy, and restart:
+
+```sh
+cd spicetify-extensions
+git fetch --tags && git checkout v1.0.3   # the version Diaton asks for
+
+# Docker (option A): rebuild, then start it again with the same `docker run` as before
+cd crate/bridge && docker build -t crate-bridge .
+docker rm -f crate-bridge
+# ...the `docker run -d --name crate-bridge ...` command from option A
+
+# systemd (option B): copy the three modules again, then restart
+cd crate
+sudo cp bridge/bridge.py bridge/matcher.py bridge/tidal_auth.py /opt/crate/
+sudo systemctl restart crate-bridge
+
+# Either way: "version" should now be the one you checked out
+curl -s -H "Authorization: Bearer <your token>" http://127.0.0.1:8787/health
+```
+
+Your token, Tidal session, job history and downloaded files live under the data directory and are
+kept. Then choose **Check again** in Diaton's settings.
+
 ## Endpoints
 
 | Method | Path               | Auth               | Notes                                                                                  |

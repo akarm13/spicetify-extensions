@@ -41,6 +41,7 @@ export const DEFAULTS = {
   keyPopover: true,
   chipStyle: 'filled',
   hideWithMixing: true,
+  keyConfidence: true,
 
   // Downloads
   endpoint: '',

@@ -5,6 +5,11 @@
  * either the selected tracks or the full paginated playlist under one of three DJ arc presets,
  * highlights transition seams, and lets you preview, queue, save as a brand-new playlist, export
  * (M3U8 / Rekordbox XML / CSV / text), or download the set.
+ *
+ * The order is editable. A row can be moved by hand, locked where it is, or pinned as the start or
+ * the end of the set. The rule that keeps this coherent: a locked or pinned track never moves
+ * unless the user moves or releases it, and once anything has been moved by hand the order on
+ * screen is kept until the user asks for it to be sequenced again with "Re-order".
  */
 
 import { isBridgeConfigured } from '../config.ts';
@@ -20,7 +25,7 @@ import { el } from '../utils/dom.ts';
 import { openDrawer } from './drawer.ts';
 import { countLinked, exportCSV, exportM3U8, exportRekordboxXML } from './export.ts';
 import { downloadedFilesByTrack } from '../spotify/bridge.ts';
-import { orderSet, scoreSeams, toCandidate } from './sequencer.ts';
+import { fixedSlots, orderSet, scoreSeams, toCandidate } from './sequencer.ts';
 
 const MAX_ROWS = 250;
 
@@ -39,6 +44,17 @@ function notify(message, isError: any = false) {
 /** Intentionally start playback on a track for auditioning. */
 const PLAY_ICON =
   '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentcolor" aria-hidden="true"><path d="M4 2.6v10.8a.6.6 0 0 0 .9.5l8.6-5.4a.6.6 0 0 0 0-1L4.9 2.1a.6.6 0 0 0-.9.5Z"/></svg>';
+
+// Row tools in the set planner. Drawn here, like the play icon, so each stays next to its one use.
+const START_ICON =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentcolor" aria-hidden="true"><path d="M2 2h1.5v12H2zM5.5 2.9v10.2a.5.5 0 0 0 .78.42l7.6-5.1a.5.5 0 0 0 0-.84l-7.6-5.1a.5.5 0 0 0-.78.42Z"/></svg>';
+const END_ICON =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentcolor" aria-hidden="true"><path d="M12.5 2H14v12h-1.5zM2 2.9v10.2a.5.5 0 0 0 .78.42l7.6-5.1a.5.5 0 0 0 0-.84l-7.6-5.1A.5.5 0 0 0 2 2.9Z"/></svg>';
+const LOCK_ICON =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentcolor" aria-hidden="true"><path fill-rule="evenodd" d="M4.5 7V5a3.5 3.5 0 0 1 7 0v2h.5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h.5ZM6 7h4V5a2 2 0 0 0-4 0v2Z"/></svg>';
+
+// How far the pointer travels before a press on a row becomes a drag and stops being a click.
+const DRAG_THRESHOLD = 4;
 
 /**
  * A play-icon Preview button. Icon-only so a drawer row keeps its width for the track name;
@@ -213,66 +229,214 @@ export function setlistText(order) {
 }
 
 /**
- * Pure stateful Set Planner session: supports arc switching and one-click outlier exclusion.
+ * Pure stateful Set Planner session: the order as shown, and everything that can change it.
+ *
+ * Two kinds of order. A computed one, which follows the arc: switching arc, excluding outliers or
+ * pinning a start re-sequences it straight away. And a manual one, from the first time a track is
+ * moved by hand: from then on nothing re-sequences it except `reorder()`, so switching arc cannot
+ * throw the user's work away. In both, a locked track keeps its position and a pinned track stays
+ * first or last, through hand moves and through every re-sequencing; they are never excluded as
+ * outliers either, since the user placed them on purpose.
  */
 export function createPlannerSession(candidates, { startUri = null, arc = 'smooth' }: any = {}) {
   const pool = Array.isArray(candidates) ? candidates.slice() : [];
   let currentArc = ARC_PRESETS.some((p) => p.id === arc) ? arc : 'smooth';
   let excludeOutliers = false;
   let excludedUris = new Set();
+  let pinnedStart = startUri && pool.some((t) => t.uri === startUri) ? startUri : null;
+  let pinnedEnd = null;
+  const locked = new Set();
+  let manual = false;
+  let order = [];
+  let state;
 
-  const compute = () => {
-    const active = excludeOutliers ? pool.filter((t) => !excludedUris.has(t.uri)) : pool;
-    const effectiveStart = startUri && active.some((t) => t.uri === startUri) ? startUri : null;
-    const ordered = orderSet(active, { startUri: effectiveStart, arc: currentArc });
-    const analysis = scoreSeams(ordered);
-    return {
-      ordered,
+  const activeTracks = () =>
+    excludeOutliers ? pool.filter((t) => !excludedUris.has(t.uri)) : pool;
+  const isHeld = (uri) => uri === pinnedStart || uri === pinnedEnd || locked.has(uri);
+  // A locked track is fixed at the position it has in the order on screen right now.
+  const constraints = () => ({
+    startUri: pinnedStart,
+    endUri: pinnedEnd,
+    fixed: order
+      .map((track, index) => ({ uri: track.uri, index }))
+      .filter((entry) => locked.has(entry.uri)),
+  });
+
+  /** Sequence the unheld tracks afresh under the current arc. */
+  const sequence = () => {
+    order = orderSet(activeTracks(), { arc: currentArc, constraints: constraints() });
+    manual = false;
+  };
+
+  /** Keep `freeSequence` in the order given, laid out around the held tracks. */
+  const layOut = (freeSequence) => {
+    const slots = fixedSlots(activeTracks(), constraints());
+    let next = 0;
+    order = slots.map((held) => held ?? freeSequence[next++]).filter(Boolean);
+  };
+
+  /** The tracks "Exclude outliers" would take out: never a held one, never down to under two. */
+  const excludable = (analysis) => {
+    const targets =
+      analysis.outlierIndices.length > 0 ? analysis.outlierIndices : analysis.roughIndices;
+    const uris = [];
+    for (const index of targets) {
+      const uri = order[index]?.uri;
+      if (!uri || isHeld(uri)) continue;
+      if (pool.length - uris.length <= 2) break;
+      uris.push(uri);
+    }
+    return uris;
+  };
+
+  const snapshot = () => {
+    const analysis = scoreSeams(order);
+    const excludableUris = excludeOutliers ? [] : excludable(analysis);
+    state = {
+      ordered: order,
       analysis,
       arc: currentArc,
       excludeOutliers,
       excludedCount: excludeOutliers ? excludedUris.size : 0,
+      excludableUris,
+      excludableCount: excludableUris.length,
+      manual,
+      startUri: pinnedStart,
+      endUri: pinnedEnd,
+      lockedUris: new Set(locked),
     };
+    return state;
   };
 
-  let state = compute();
+  /** The positions hand moves may use, in order: every one not held by a lock or a pin. */
+  const freePositions = () => {
+    const positions = [];
+    order.forEach((track, index) => {
+      if (!isHeld(track.uri)) positions.push(index);
+    });
+    return positions;
+  };
+
+  const moveToRank = (uri, pickRank) => {
+    if (isHeld(uri)) return state;
+    const positions = freePositions();
+    const rank = positions.indexOf(order.findIndex((track) => track.uri === uri));
+    if (rank < 0) return state;
+    const target = Math.max(0, Math.min(positions.length - 1, pickRank(rank, positions)));
+    if (target === rank) return state;
+
+    const freeSequence = positions.map((index) => order[index]);
+    const [moved] = freeSequence.splice(rank, 1);
+    freeSequence.splice(target, 0, moved);
+    layOut(freeSequence);
+    manual = true;
+    return snapshot();
+  };
+
+  const pin = (uri, which) => {
+    if (!uri || !order.some((track) => track.uri === uri)) return state;
+    const current = which === 'start' ? pinnedStart : pinnedEnd;
+    if (current === uri) {
+      // Pressing the pin again releases it. The track stays where it is, free to move.
+      if (which === 'start') pinnedStart = null;
+      else pinnedEnd = null;
+      return snapshot();
+    }
+    // One track cannot open and close the set, and a pin replaces a lock.
+    if (which === 'start') {
+      if (pinnedEnd === uri) pinnedEnd = null;
+      pinnedStart = uri;
+    } else {
+      if (pinnedStart === uri) pinnedStart = null;
+      pinnedEnd = uri;
+    }
+    locked.delete(uri);
+    // A computed order is sequenced again from the new pin; a manual one only has the pinned track
+    // carried to its end of the list, everything else as it was.
+    if (manual) layOut(order.filter((track) => !isHeld(track.uri)));
+    else sequence();
+    return snapshot();
+  };
+
+  sequence();
+  snapshot();
 
   return {
     getState() {
       return state;
     },
+    /** Select an arc. A computed order follows it at once; a manual one waits for `reorder()`. */
     setArc(nextArc) {
       if (!ARC_PRESETS.some((p) => p.id === nextArc)) return state;
       currentArc = nextArc;
-      state = compute();
-      return state;
+      if (!manual) sequence();
+      return snapshot();
+    },
+    /** Sequence again under the selected arc, around locked and pinned tracks. Ends manual order. */
+    reorder() {
+      sequence();
+      return snapshot();
+    },
+    /**
+     * Move a track by hand to `toIndex` (or the nearest position not held by a lock or a pin).
+     * Held tracks stay exactly where they are, so a move steps over them.
+     */
+    move(uri, toIndex) {
+      return moveToRank(uri, (_rank, positions) => {
+        let nearest = 0;
+        for (let i = 1; i < positions.length; i += 1) {
+          if (Math.abs(positions[i] - toIndex) < Math.abs(positions[nearest] - toIndex))
+            nearest = i;
+        }
+        return nearest;
+      });
+    },
+    /** Move a track up (`-1`) or down (`+1`) to the next position that is not held. */
+    moveBy(uri, delta) {
+      return moveToRank(uri, (rank) => rank + delta);
+    },
+    /** Where `moveBy` would put the track, or -1 when it cannot move that way. */
+    moveTarget(uri, delta) {
+      if (isHeld(uri)) return -1;
+      const positions = freePositions();
+      const rank = positions.indexOf(order.findIndex((track) => track.uri === uri));
+      const target = rank + delta;
+      return rank >= 0 && target >= 0 && target < positions.length ? positions[target] : -1;
+    },
+    /** Lock a track at the position it is in, or release it. A pinned track is already held. */
+    toggleLock(uri) {
+      if (uri === pinnedStart || uri === pinnedEnd) return state;
+      if (!order.some((track) => track.uri === uri)) return state;
+      if (locked.has(uri)) locked.delete(uri);
+      else locked.add(uri);
+      return snapshot();
+    },
+    /** Pin a track as the first of the set; the same track again releases the pin. */
+    setStart(uri) {
+      return pin(uri, 'start');
+    },
+    /** Pin a track as the last of the set; the same track again releases the pin. */
+    setEnd(uri) {
+      return pin(uri, 'end');
     },
     toggleExcludeOutliers() {
       if (excludeOutliers) {
+        const restored = pool.filter((track) => excludedUris.has(track.uri));
+        const kept = order.filter((track) => !isHeld(track.uri));
         excludeOutliers = false;
         excludedUris = new Set();
-        state = compute();
-        return state;
+        // Back into a manual order they go at the end, where they disturb nothing.
+        if (manual) layOut([...kept, ...restored]);
+        else sequence();
+        return snapshot();
       }
 
-      const nextExcluded = new Set();
-      const targetIndices =
-        state.analysis.outlierIndices.length > 0
-          ? state.analysis.outlierIndices
-          : state.analysis.roughIndices;
-
-      for (const idx of targetIndices) {
-        if (pool.length - nextExcluded.size <= 2) break;
-        const track = state.ordered[idx];
-        if (track?.uri) nextExcluded.add(track.uri);
-      }
-
-      if (nextExcluded.size > 0) {
-        excludeOutliers = true;
-        excludedUris = nextExcluded;
-        state = compute();
-      }
-      return state;
+      if (state.excludableUris.length === 0) return state;
+      excludeOutliers = true;
+      excludedUris = new Set(state.excludableUris);
+      if (manual) layOut(order.filter((t) => !isHeld(t.uri) && !excludedUris.has(t.uri)));
+      else sequence();
+      return snapshot();
     },
   };
 }
@@ -477,6 +641,89 @@ export function buildExportButtons(getOrder, playlistName) {
   return actions;
 }
 
+/** Put keyboard focus on a track's row in the planner list. */
+function focusRow(container, uri) {
+  for (const node of container?.querySelectorAll?.('[data-crate-focus]') ?? []) {
+    if (node.dataset?.crateFocus === `row:${uri}`) {
+      node.focus?.();
+      return;
+    }
+  }
+}
+
+/**
+ * Where a row dragged from `from` lands when the pointer is at height `y`: above the middle of a
+ * row means before it, below the middle of the last row means the end. Returned as the index the
+ * dragged row itself ends up at.
+ */
+export function dropIndex(rects, from, y) {
+  let slot = rects.length;
+  for (let i = 0; i < rects.length; i += 1) {
+    if (y < rects[i].top + rects[i].height / 2) {
+      slot = i;
+      break;
+    }
+  }
+  // Taking the row out first shifts every later slot up by one.
+  return Math.max(0, Math.min(rects.length - 1, slot > from ? slot - 1 : slot));
+}
+
+/**
+ * Pointer drag for one planner row. A press that travels becomes a drag: the row is marked, the
+ * row it would land beside shows a line, and letting go reports the landing index to `onDrop`.
+ * A press that does not travel stays an ordinary click.
+ */
+function attachRowDrag(row, index, rows, { onDrop }: any) {
+  let drag = null; // { y, active, target }
+
+  const mark = (target) => {
+    for (const node of rows)
+      node.classList.remove('crate-plan__row--drop-before', 'crate-plan__row--drop-after');
+    if (target === null || target === index) return;
+    rows[target]?.classList.add(
+      target < index ? 'crate-plan__row--drop-before' : 'crate-plan__row--drop-after',
+    );
+  };
+  const finish = () => {
+    row.classList.remove('crate-plan__row--dragging');
+    mark(null);
+    drag = null;
+  };
+
+  row.addEventListener('pointerdown', (event) => {
+    // Primary button only, and never from one of the row's own buttons.
+    if (event.button > 0 || event.target?.closest?.('button')) return;
+    drag = { y: event.clientY, active: false, target: index };
+    try {
+      row.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Without capture the drag still works while the pointer stays over the list.
+    }
+  });
+  row.addEventListener('pointermove', (event) => {
+    if (!drag) return;
+    if (!drag.active) {
+      if (Math.abs(event.clientY - drag.y) < DRAG_THRESHOLD) return;
+      drag.active = true;
+      row.classList.add('crate-plan__row--dragging');
+    }
+    event.preventDefault?.();
+    drag.target = dropIndex(
+      rows.map((node) => node.getBoundingClientRect()),
+      index,
+      event.clientY,
+    );
+    mark(drag.target);
+  });
+  row.addEventListener('pointerup', () => {
+    if (!drag) return;
+    const { active, target } = drag;
+    finish();
+    if (active) onDrop(target);
+  });
+  row.addEventListener('pointercancel', finish);
+}
+
 export async function openSetPlanner(uris) {
   const selected = Array.isArray(uris) ? uris : uris ? [uris] : [];
   const startUri = selected.length === 1 ? selected[0] : null;
@@ -524,13 +771,21 @@ export async function openSetPlanner(uris) {
   let downloadStatus = '';
   let downloading = false;
   let activeDlBtn = null;
+  // What the last edit did, for the status line; shown by the next render and then dropped.
+  let announcement = '';
+  let dragJustEnded = false;
 
   const render = () => {
     activeDlBtn = null;
     const state = session.getState();
-    const { ordered, analysis, arc, excludeOutliers, excludedCount } = state;
+    const { ordered, analysis, arc, excludeOutliers, excludedCount, manual } = state;
     const roughCount = analysis.roughIndices.length;
+    const arcLabel = ARC_PRESETS.find((p) => p.id === arc)?.label || 'Smooth';
+    // A set ordered by hand is not the arc's order, so it is not saved under the arc's name.
+    const setName = `Diaton Set (${manual ? 'Custom' : arcLabel})`;
 
+    // The subtitle is the drawer's live status line, so what a move or a lock just did is said
+    // there, once, after the counts it changed.
     drawer.setSubtitle(
       [
         `${ordered.length} tracks`,
@@ -538,10 +793,13 @@ export async function openSetPlanner(uris) {
         roughCount === 0
           ? 'every transition mixes'
           : `${roughCount} clash${roughCount === 1 ? '' : 'es'}`,
+        manual ? 'your order' : '',
+        announcement,
       ]
         .filter(Boolean)
         .join(' · '),
     );
+    announcement = '';
 
     const bodyFrag = el('div');
 
@@ -568,13 +826,32 @@ export async function openSetPlanner(uris) {
     }
     arcSection.appendChild(pills);
 
-    if (
-      analysis.outlierIndices.length > 0 ||
-      analysis.roughIndices.length > 0 ||
-      excludedCount > 0
-    ) {
+    // Once a track has been moved by hand the arc no longer reorders on its own: say so, and offer
+    // the one action that does.
+    if (manual) {
+      const notice = el('div', 'crate-plan__notice');
+      notice.appendChild(
+        el(
+          'span',
+          '',
+          `You moved tracks by hand, so this order is kept. Re-order sequences it again as ${arcLabel}; locked and pinned tracks stay where they are.`,
+        ),
+      );
+      const reorderBtn = el('button', 'crate-btn crate-btn--small', 'Re-order');
+      reorderBtn.type = 'button';
+      reorderBtn.dataset.crateFocus = 'reorder';
+      reorderBtn.addEventListener('click', () => {
+        session.reorder();
+        announcement = `re-ordered as ${arcLabel}`;
+        render();
+      });
+      notice.appendChild(reorderBtn);
+      arcSection.appendChild(notice);
+    }
+
+    if (state.excludableCount > 0 || excludedCount > 0) {
       const controls = el('div', 'crate-drawer__actions');
-      const outlierCount = analysis.outlierIndices.length || analysis.roughIndices.length;
+      const outlierCount = state.excludableCount;
       const outlierLabel = excludeOutliers
         ? `Restore ${excludedCount} excluded`
         : `Exclude ${outlierCount} outlier${outlierCount === 1 ? '' : 's'}`;
@@ -593,6 +870,31 @@ export async function openSetPlanner(uris) {
     // Ordered track list with inline transition seams.
     const list = el('div', 'crate-drawer__list');
     const visible = ordered.slice(0, MAX_ROWS);
+    const rowNodes = [];
+
+    list.appendChild(
+      el(
+        'p',
+        'crate-picker__hint',
+        'Drag a track to move it, or focus it and press Alt+↑ or Alt+↓. Lock a track to keep it where it is when the set is re-ordered.',
+      ),
+    );
+
+    const place = (uri) => session.getState().ordered.findIndex((t) => t.uri === uri) + 1;
+    const afterEdit = (uri, text) => {
+      announcement = text;
+      render();
+      // The row was rebuilt; keyboard focus goes back to the control it was on, and after a drag,
+      // where nothing in the list had it, to the moved row.
+      if (!drawer.bodyEl.contains?.(document.activeElement)) focusRow(drawer.bodyEl, uri);
+    };
+    const moveByKey = (track, delta) => {
+      const target = session.moveTarget(track.uri, delta);
+      // Only rows on screen can be edited; a move may not carry one past the last of them.
+      if (target < 0 || target >= visible.length) return;
+      session.moveBy(track.uri, delta);
+      afterEdit(track.uri, `${track.title} moved to ${place(track.uri)} of ${ordered.length}`);
+    };
 
     for (let i = 0; i < visible.length; i += 1) {
       if (i > 0) {
@@ -601,7 +903,8 @@ export async function openSetPlanner(uris) {
           const seamEl = el(
             'div',
             `crate-drawer__seam${seam.level === 'clash' ? ' crate-drawer__seam--rough' : ''}`,
-            // A clash says what clashes, in Next Up's words; a clean seam just shows the move.
+            // A clash says what clashes, in Next Up's words; a clean seam just shows the move (and
+            // the meter to check, which the summary carries itself).
             seam.level === 'clash' ? `${transitionWord(seam)} · ${seam.summary}` : seam.summary,
           );
           list.appendChild(seamEl);
@@ -609,11 +912,35 @@ export async function openSetPlanner(uris) {
       }
 
       const track = visible[i];
-      const row = el('div', 'crate-drawer__row');
-      row.setAttribute('role', 'button');
+      const isStart = state.startUri === track.uri;
+      const isEnd = state.endUri === track.uri;
+      const isLocked = state.lockedUris.has(track.uri);
+      const held = isStart || isEnd || isLocked;
+
+      const row = el(
+        'div',
+        `crate-drawer__row crate-plan__row${held ? ' crate-plan__row--held' : ''}`,
+      );
+      // A group, not a button: it holds buttons of its own. Its name is the whole line, with what
+      // holds it in place, so a screen reader hears the same thing the row shows.
+      row.setAttribute('role', 'group');
+      row.setAttribute(
+        'aria-label',
+        [
+          `${i + 1}. ${track.artist ? `${track.title} — ${track.artist}` : track.title}`,
+          track.camelot,
+          formatBpm(track.tempo),
+          isStart ? 'start of the set' : isEnd ? 'end of the set' : isLocked ? 'locked' : '',
+        ]
+          .filter(Boolean)
+          .join(', '),
+      );
+      row.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
       row.tabIndex = 0;
       row.dataset.crateFocus = `row:${track.uri}`;
-      row.title = 'Click to preview track';
+      row.title = held
+        ? 'Click to preview. Unlock or unpin to move.'
+        : 'Click to preview. Drag, or press Alt+↑ or Alt+↓, to move.';
 
       const indexNode = el('span', 'crate-picker__index', String(i + 1));
       const titleWrap = el('span', 'crate-picker__title');
@@ -623,17 +950,96 @@ export async function openSetPlanner(uris) {
       );
       const meta = el('span', 'crate-picker__meta', formatBpm(track.tempo));
 
-      row.append(indexNode, titleWrap, meta);
+      // What holds the row, shown whether or not its tools are (they appear on hover and focus).
+      const flag = el('span', 'crate-plan__flag');
+      if (isStart) flag.textContent = 'Start';
+      else if (isEnd) flag.textContent = 'End';
+      else if (isLocked) flag.innerHTML = LOCK_ICON;
+
+      const tool = (key, icon, label, pressed, onPress) => {
+        const button = el('button', 'crate-btn crate-btn--ghost crate-btn--icon crate-plan__tool');
+        button.type = 'button';
+        button.dataset.crateFocus = `${key}:${track.uri}`;
+        button.innerHTML = icon;
+        button.title = label;
+        button.setAttribute('aria-label', `${label}: ${track.title}`);
+        button.setAttribute('aria-pressed', String(pressed));
+        button.addEventListener('click', (event) => {
+          // The row itself previews on click; a tool is not a click on the row.
+          event.stopPropagation();
+          onPress();
+        });
+        return button;
+      };
+      const tools = el('span', 'crate-drawer__actions crate-plan__tools');
+      const lockBtn = tool(
+        'lock',
+        LOCK_ICON,
+        isLocked ? 'Unlock' : 'Lock in place',
+        isLocked,
+        () => {
+          session.toggleLock(track.uri);
+          afterEdit(track.uri, `${track.title} ${isLocked ? 'unlocked' : `locked at ${i + 1}`}`);
+        },
+      );
+      // A pin already holds the track; the lock has nothing to add until the pin is released.
+      lockBtn.disabled = isStart || isEnd;
+      tools.append(
+        tool('start', START_ICON, isStart ? 'Unpin from the start' : 'Start here', isStart, () => {
+          session.setStart(track.uri);
+          afterEdit(track.uri, `${track.title} ${isStart ? 'unpinned' : 'starts the set'}`);
+        }),
+        tool('end', END_ICON, isEnd ? 'Unpin from the end' : 'End here', isEnd, () => {
+          session.setEnd(track.uri);
+          afterEdit(track.uri, `${track.title} ${isEnd ? 'unpinned' : 'ends the set'}`);
+        }),
+        lockBtn,
+      );
+
+      row.append(indexNode, titleWrap, flag, meta, tools);
 
       const handlePreview = () => previewTrack(track.uri);
-      row.addEventListener('click', handlePreview);
+      row.addEventListener('click', () => {
+        // The click that ends a drag is the drop, not a request to play the track.
+        if (dragJustEnded) return;
+        handlePreview();
+      });
       row.addEventListener('keydown', (event) => {
+        // Keys pressed on one of the row's own buttons are that button's.
+        if (event.target !== row) return;
+        if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+          event.preventDefault();
+          event.stopPropagation();
+          moveByKey(track, event.key === 'ArrowUp' ? -1 : 1);
+          return;
+        }
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           handlePreview();
         }
       });
 
+      if (!held) {
+        attachRowDrag(row, i, rowNodes, {
+          onDrop: (toIndex) => {
+            dragJustEnded = true;
+            setTimeout(() => {
+              dragJustEnded = false;
+            }, 0);
+            if (toIndex === i) return;
+            session.move(track.uri, toIndex);
+            // Dropped where only held tracks are, it has nowhere to go and stays put.
+            if (place(track.uri) === i + 1) return;
+            afterEdit(
+              track.uri,
+              `${track.title} moved to ${place(track.uri)} of ${ordered.length}`,
+            );
+            focusRow(drawer.bodyEl, track.uri);
+          },
+        });
+      }
+
+      rowNodes.push(row);
       list.appendChild(row);
     }
 
@@ -642,7 +1048,7 @@ export async function openSetPlanner(uris) {
         el(
           'p',
           'crate-picker__hint',
-          `Showing the first ${MAX_ROWS}. Queue, Save, and Export include all ${ordered.length} tracks.`,
+          `Showing the first ${MAX_ROWS}; only these can be moved, locked or pinned. Queue, Save, and Export include all ${ordered.length} tracks.`,
         ),
       );
     }
@@ -666,9 +1072,8 @@ export async function openSetPlanner(uris) {
     saveBtn.dataset.crateFocus = 'save';
     saveBtn.addEventListener('click', async () => {
       saveBtn.disabled = true;
-      const presetLabel = ARC_PRESETS.find((p) => p.id === arc)?.label || 'Smooth';
       await saveAsNewPlaylist(
-        `Diaton Set (${presetLabel})`,
+        setName,
         ordered.map((t) => t.uri),
       );
       saveBtn.disabled = false;
@@ -709,10 +1114,7 @@ export async function openSetPlanner(uris) {
 
     footFrag.append(
       primaryActions,
-      buildExportButtons(
-        () => session.getState().ordered,
-        `Diaton Set (${ARC_PRESETS.find((p) => p.id === arc)?.label || 'Smooth'})`,
-      ),
+      buildExportButtons(() => session.getState().ordered, setName),
     );
     drawer.setFooter(footFrag);
   };

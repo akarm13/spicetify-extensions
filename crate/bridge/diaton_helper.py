@@ -4,6 +4,7 @@
     diaton-helper run          run in the foreground (what autostart runs)
     diaton-helper status       what is installed and whether the helper is answering
     diaton-helper login        sign in to Tidal
+    diaton-helper restart      restart the running helper, after installing a new version
     diaton-helper autostart on|off
 
 Spotify's renderer cannot start programs, so Diaton talks to this helper over 127.0.0.1. The helper
@@ -17,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -190,6 +192,23 @@ def autostart_off() -> Path | None:
     return None
 
 
+def restart_autostart() -> bool:
+    """Restart the helper that autostart runs. False when autostart is not running one here.
+
+    Installing a new version replaces the files but not the process started from the old ones, so
+    the old helper keeps answering until it is restarted. Windows has no service to ask: its
+    autostart is a script that runs once at sign-in.
+    """
+    platform = _platform()
+    if platform == "win32" or not autostart_paths()[platform].exists():
+        return False
+    if platform == "darwin":
+        command = ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{LABEL}"]
+    else:
+        command = ["systemctl", "--user", "restart", f"{SERVICE}.service"]
+    return subprocess.run(command, capture_output=True).returncode == 0
+
+
 def probe(port: int) -> dict | None:
     """Ask a running helper for its health, as Diaton would."""
     request = urllib.request.Request(f"http://127.0.0.1:{port}/health")
@@ -282,6 +301,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     health = probe(args.port)
     if health:
         print(f"  ✓ Answering on 127.0.0.1:{args.port} ({health.get('mode')} mode)")
+        running = health.get("version")
+        if running != bridge.HELPER_VERSION:
+            # Installed and running are different programs until the running one is restarted.
+            print(
+                f"  ✗ The helper that is running is version {running or 'unknown'}, but "
+                f"{bridge.HELPER_VERSION} is installed: run `diaton-helper restart`"
+            )
+            ready = False
     else:
         print(f"  ✗ Not answering on 127.0.0.1:{args.port}: run `diaton-helper setup`")
         ready = False
@@ -312,6 +339,41 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_restart(args: argparse.Namespace, attempts: int = 20, pause: float = 0.5) -> int:
+    if not restart_autostart():
+        print(
+            "Autostart is not running the helper here, so there is nothing to restart for you.\n"
+            "Stop the helper that is running (close its terminal; on Windows, sign out and back in),\n"
+            "then start it with `diaton-helper run`, or `diaton-helper setup` to start it at login.",
+            file=sys.stderr,
+        )
+        return 1
+
+    # The old process has to stop and the new one bind the port; that is not instant.
+    health = None
+    for _ in range(attempts):
+        health = probe(args.port)
+        if health and health.get("version") == bridge.HELPER_VERSION:
+            print(f"Restarted: diaton-helper {bridge.HELPER_VERSION} is answering on 127.0.0.1:{args.port}.")
+            return 0
+        time.sleep(pause)
+
+    if health:
+        print(
+            f"The helper answering on 127.0.0.1:{args.port} is still version "
+            f"{health.get('version') or 'unknown'}, not {bridge.HELPER_VERSION}. "
+            "Another copy may be running: stop it, then run `diaton-helper restart` again.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"Restarted, but nothing is answering on 127.0.0.1:{args.port} yet. "
+            "`diaton-helper status` shows what is wrong.",
+            file=sys.stderr,
+        )
+    return 1
+
+
 def cmd_autostart(args: argparse.Namespace) -> int:
     if args.state == "on":
         path = autostart_on(Path(args.dir).expanduser().resolve(), args.port)
@@ -338,6 +400,9 @@ def build_parser() -> argparse.ArgumentParser:
     common(sub.add_parser("run", help="run in the foreground")).set_defaults(func=cmd_run)
     common(sub.add_parser("status", help="what is installed and running")).set_defaults(func=cmd_status)
     sub.add_parser("login", help="sign in to Tidal").set_defaults(func=cmd_login)
+    restart = sub.add_parser("restart", help="restart the running helper, after installing a new version")
+    restart.add_argument("--port", type=int, default=DEFAULT_PORT, help="loopback port Diaton calls")
+    restart.set_defaults(func=cmd_restart)
     auto = common(sub.add_parser("autostart", help="start at login, or stop doing so"))
     auto.add_argument("state", choices=["on", "off"])
     auto.set_defaults(func=cmd_autostart)

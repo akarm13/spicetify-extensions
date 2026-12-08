@@ -7,17 +7,24 @@ import {
   COLUMN_WIDTH_MAX,
 } from '../config.ts';
 import { setColumnWidth } from '../tracklist/column.ts';
+import { GridCoordinator } from '../tracklist/grid.ts';
 import { clearAllCache } from '../data/trackCache.ts';
+import { diagnosticsText, healthLines, healthSnapshot } from '../data/health.ts';
+import { VERSION } from '../version.ts';
 import {
+  BRIDGE_UPDATE_GUIDE_URL,
   deleteJob,
   FFMPEG_URL,
   fileNameFor,
   HELPER_GUIDE_URL,
   HELPER_INSTALL_COMMAND,
+  HELPER_RESTART_COMMAND,
   HELPER_SETUP_COMMAND,
+  HELPER_UPDATE_COMMAND,
   helperStatus,
   isInsecureEndpoint,
   isLocalHelper,
+  knownHelper,
   listJobs,
   retryJob,
   revealJob,
@@ -426,7 +433,9 @@ function setupStep(step, body?) {
   const mark = el('span', 'crate-setup__mark', step.ok ? '✓' : '•');
   mark.setAttribute('aria-hidden', 'true');
   head.append(mark, el('span', 'crate-setup__label', step.label));
-  head.setAttribute('aria-label', `${step.label}: ${step.ok ? 'done' : 'to do'}`);
+  // An advisory step is worth doing but holds nothing up, and is said that way.
+  const state = step.ok ? 'done' : step.advisory ? 'update available' : 'to do';
+  head.setAttribute('aria-label', `${step.label}: ${state}`);
   row.appendChild(head);
   if (!step.ok && body) row.appendChild(body);
   return row;
@@ -494,16 +503,46 @@ function waitForSignIn(refresh, { intervalMs = 3000, timeoutMs = 5 * 60 * 1000 }
   setTimeout(tick, intervalMs);
 }
 
+/**
+ * What to do about a helper older than this version of Diaton needs. Locally that is two commands:
+ * install the matching version, then restart the one that is running. A remote bridge is updated on
+ * its own machine, so that gets the guide instead.
+ */
+function updateHelp(step, status) {
+  const body = el('div', 'crate-setup__body');
+  body.appendChild(el('p', 'crate-row__hint', step.detail));
+  if (!status.local) {
+    body.append(
+      el('p', 'crate-row__hint', 'Update it on the machine it runs on, then restart it.'),
+      externalLink('How to update the bridge', BRIDGE_UPDATE_GUIDE_URL),
+    );
+    return body;
+  }
+  body.append(
+    el('p', 'crate-setup__n', '1. Install the matching helper'),
+    commandLine(HELPER_UPDATE_COMMAND),
+    el('p', 'crate-setup__n', '2. Restart it, so the new version is the one running'),
+    commandLine(HELPER_RESTART_COMMAND),
+    el(
+      'p',
+      'crate-row__hint',
+      'On Windows, or if you start the helper yourself, stop it and start it again instead (on Windows, signing out and back in does that). Then choose Check again.',
+    ),
+  );
+  return body;
+}
+
 function helpFor(step, status, refresh) {
   if (step.id === 'helper') {
     if (status.local) return installHelp();
     return el('p', 'crate-row__hint crate-status--err', step.detail || 'No answer.');
   }
+  if (step.id === 'version') return updateHelp(step, status);
   if (step.id === 'tiddl') {
     const body = el('div', 'crate-setup__body');
     body.append(
       el('p', 'crate-row__hint', 'tiddl comes with the helper. Reinstall it:'),
-      commandLine(HELPER_INSTALL_COMMAND.replace('uv tool install', 'uv tool install --reinstall')),
+      commandLine(HELPER_UPDATE_COMMAND),
     );
     return body;
   }
@@ -537,7 +576,12 @@ async function renderSetup(container, onReady) {
   const title = el(
     'div',
     `crate-setup__title ${status.ready ? 'crate-status--ok' : ''}`,
-    status.ready ? 'Ready to download' : 'Set up downloads',
+    // An out-of-date helper still downloads, so it is ready; the title says there is more to do.
+    !status.ready
+      ? 'Set up downloads'
+      : status.outdated
+        ? `Ready to download. ${status.local ? 'The helper' : 'The bridge'} has an update.`
+        : 'Ready to download',
   );
   container.appendChild(title);
 
@@ -556,6 +600,88 @@ async function renderSetup(container, onReady) {
     container.appendChild(el('p', 'crate-row__hint', `Files are saved to ${status.folder}`));
   }
   if (status.ready) onReady?.();
+}
+
+const HEALTH_MARKS = { ok: '✓', info: '•', warn: '!', err: '!' };
+const HEALTH_REFRESH_MS = 1000;
+
+/**
+ * Whether the two things Diaton cannot do without are working: recognising the rows on this page,
+ * and getting key data from Spotify. Each line is a full sentence with a mark beside it, so nothing
+ * depends on colour. It is redrawn while the dialog is open, since a rate limit counts down and a
+ * page fills in.
+ */
+function healthBlock() {
+  const block = el('div', 'crate-health');
+  const lines = el('div', 'crate-health__lines');
+  const actions = el('div', 'crate-health__actions');
+  const fallback = el('pre', 'crate-code crate-health__text');
+  fallback.hidden = true;
+
+  const snapshot = () => {
+    let rows = [];
+    try {
+      rows = GridCoordinator.getAllTrackRows();
+    } catch {}
+    return healthSnapshot({ rows, columnOff: !CONFIG.playlist });
+  };
+
+  let drawn = '';
+  const draw = () => {
+    const current = healthLines(snapshot());
+    const signature = current.map((line) => `${line.level}\u0000${line.text}`).join('\n');
+    // Only when a sentence changes: a redraw every second would restart a screen reader mid-line.
+    if (signature === drawn) return;
+    drawn = signature;
+    lines.textContent = '';
+    for (const line of current) {
+      const row = el('div', `crate-health__line crate-health__line--${line.level}`);
+      const mark = el('span', 'crate-health__mark', HEALTH_MARKS[line.level]);
+      mark.setAttribute('aria-hidden', 'true');
+      row.append(mark, el('span', 'crate-health__sentence', line.text));
+      lines.appendChild(row);
+    }
+  };
+
+  const copy = el('button', 'crate-btn crate-btn--ghost', 'Copy diagnostics');
+  copy.type = 'button';
+  copy.setAttribute('aria-label', 'Copy diagnostics: versions and this status, as plain text');
+  copy.addEventListener('click', async () => {
+    const text = diagnosticsText({
+      version: VERSION,
+      spotifyVersion: Spicetify?.Platform?.version,
+      helper: knownHelper(),
+      snapshot: snapshot(),
+    });
+    try {
+      await navigator.clipboard.writeText(text);
+      copy.textContent = 'Copied';
+      fallback.hidden = true;
+    } catch {
+      // The clipboard can be refused; the text is short, so show it to be selected by hand.
+      copy.textContent = 'Select and copy';
+      fallback.textContent = text;
+      fallback.hidden = false;
+    }
+  });
+  actions.appendChild(copy);
+
+  block.append(lines, actions, fallback);
+  draw();
+
+  // The dialog has no close event to hang this on, so the timer stops itself once the block has
+  // been on the page and is gone, or if it never gets there.
+  let shown = false;
+  let waited = 0;
+  const timer = setInterval(() => {
+    if (block.isConnected) {
+      shown = true;
+      draw();
+    } else if (shown || (waited += 1) > 10) {
+      clearInterval(timer);
+    }
+  }, HEALTH_REFRESH_MS);
+  return block;
 }
 
 function resetRow() {
@@ -711,6 +837,9 @@ export function openSettings({ section: focus = null }: any = {}) {
   const container = el('div');
   container.style.paddingBottom = 'var(--crate-s3)';
 
+  // First, because this is what someone with a blank column opens settings to find out.
+  container.append(section('Status'), healthBlock());
+
   container.append(
     section('Display'),
     toggleRow(
@@ -780,6 +909,11 @@ export function openSettings({ section: focus = null }: any = {}) {
       'Scale popover',
       'Hover or focus a key badge to see its scale, relative key and harmonic neighbours.',
       'keyPopover',
+    ),
+    toggleRow(
+      'Mark uncertain keys',
+      "Add a ? to a key badge when Spotify's two analyses disagree about the key.",
+      'keyConfidence',
     ),
     toggleRow(
       'Hide when Spotify shows its own BPM and Key',

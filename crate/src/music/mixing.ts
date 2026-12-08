@@ -22,6 +22,12 @@ function resolveCamelot(track) {
   return normalizeCamelot(track.camelot) ?? camelotFromKey(track.key, track.mode);
 }
 
+/** A track's key as wheel number and letter, or null when it has none. */
+function parseTrack(track) {
+  const code = resolveCamelot(track);
+  return code ? { number: parseInt(code, 10), letter: code.slice(-1) } : null;
+}
+
 function validBpm(bpm) {
   return typeof bpm === 'number' && Number.isFinite(bpm) && bpm > 0;
 }
@@ -106,8 +112,10 @@ function isParallelMoodSwitch(a, b, cw) {
  * mood switch beats diagonal ±2 beats +7 semitone boost; tritone sits at the bottom.
  */
 export function mixScore(fromCode, toCode) {
-  const a = parse(fromCode);
-  const b = parse(toCode);
+  return keyFitOf(parse(fromCode), parse(toCode));
+}
+
+function keyFitOf(a, b) {
   if (!a || !b) return 0;
 
   const cw = (b.number - a.number + 12) % 12;
@@ -151,10 +159,8 @@ function tempoScore(fromTempo, toTempo, { pitchWindow = 6, maxPitch = 10 }: any 
   return Math.max(0, Math.min(1, score));
 }
 
-function harmonicBiasBonus(fromCode, toCode, bias) {
+function harmonicBiasBonus(a, b, bias) {
   if (bias !== 'build' && bias !== 'cooldown') return 0;
-  const a = parse(fromCode);
-  const b = parse(toCode);
   if (!a || !b || a.letter !== b.letter) return 0;
 
   const cw = (b.number - a.number + 12) % 12;
@@ -183,18 +189,51 @@ function energyScore(fromEnergy, toEnergy, bias) {
   return Math.max(0, 1 - Math.abs(delta) / 100);
 }
 
+/** A track's time signature as a whole number of beats, or null when Spotify gave none. */
+function meterOf(track) {
+  const raw = track?.time_signature ?? track?.timeSignature;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+}
+
 function hasTimeSignatureMismatch(from, candidate) {
-  const a = from?.time_signature ?? from?.timeSignature;
-  const b = candidate?.time_signature ?? candidate?.timeSignature;
-  return (
-    typeof a === 'number' &&
-    Number.isFinite(a) &&
-    a > 0 &&
-    typeof b === 'number' &&
-    Number.isFinite(b) &&
-    b > 0 &&
-    Math.round(a) !== Math.round(b)
+  const a = meterOf(from);
+  const b = meterOf(candidate);
+  return a !== null && b !== null && a !== b;
+}
+
+/**
+ * Everything `suggestScore` reads from a track, worked out once. Ordering a long list scores the
+ * same tracks against each other hundreds of thousands of times, and parsing the key again for
+ * every pair was most of that time. `scorePrepared` on two of these is `suggestScore` on the tracks.
+ */
+export function prepareTrack(track) {
+  return {
+    key: parseTrack(track),
+    tempo: track?.tempo,
+    energy: track?.energy,
+    meter: meterOf(track),
+  };
+}
+
+/** `suggestScore` for two tracks already passed through `prepareTrack`. */
+export function scorePrepared(
+  from,
+  candidate,
+  { pitchWindow = 6, maxPitch = 10, bias = 'steady' }: any = {},
+) {
+  const key = Math.min(
+    1,
+    keyFitOf(from.key, candidate.key) + harmonicBiasBonus(from.key, candidate.key, bias),
   );
+  const tempo = tempoScore(from.tempo, candidate.tempo, { pitchWindow, maxPitch });
+  const energy = energyScore(from.energy, candidate.energy, bias);
+
+  const w = SUGGESTION_WEIGHTS;
+  let total = key * w.key + tempo * w.tempo + energy * w.energy;
+  if (from.meter !== null && candidate.meter !== null && from.meter !== candidate.meter) {
+    total = Math.max(0, total - TIME_SIGNATURE_PENALTY);
+  }
+  return total;
 }
 
 /**
@@ -202,24 +241,8 @@ function hasTimeSignatureMismatch(from, candidate) {
  * (half/double-time aware), then energy (optionally biased for build/cooldown), with a light
  * penalty on mismatched time signatures (e.g. 3/4 vs 4/4).
  */
-export function suggestScore(
-  from,
-  candidate,
-  { pitchWindow = 6, maxPitch = 10, bias = 'steady' }: any = {},
-) {
-  const fromCode = resolveCamelot(from);
-  const toCode = resolveCamelot(candidate);
-
-  const key = Math.min(1, mixScore(fromCode, toCode) + harmonicBiasBonus(fromCode, toCode, bias));
-  const tempo = tempoScore(from?.tempo, candidate?.tempo, { pitchWindow, maxPitch });
-  const energy = energyScore(from?.energy, candidate?.energy, bias);
-
-  const w = SUGGESTION_WEIGHTS;
-  let total = key * w.key + tempo * w.tempo + energy * w.energy;
-  if (hasTimeSignatureMismatch(from, candidate)) {
-    total = Math.max(0, total - TIME_SIGNATURE_PENALTY);
-  }
-  return total;
+export function suggestScore(from, candidate, options: any = {}) {
+  return scorePrepared(prepareTrack(from), prepareTrack(candidate), options);
 }
 
 /** Human-readable DJ transition move label with clean signed steps. */
@@ -261,25 +284,33 @@ export function assessTransition(from, to) {
   const score = suggestScore(from, to);
 
   let level;
-  // What makes a clash a clash, most fundamental first: the meter, then the key, then the tempo.
+  // What to look at: the key, the tempo, or the meter. Set on every clash, and on a transition
+  // that is only held back by its meter.
   let reason = null;
+  const meterMismatch = hasTimeSignatureMismatch(from, to);
   if (!fromCode || !toCode) {
     level = 'unknown';
   } else {
     const keyFit = mixScore(fromCode, toCode);
     const absPct = tempoMatch ? Math.abs(tempoMatch.pitchPct) : 0;
-    const meterMismatch = hasTimeSignatureMismatch(from, to);
+    // "Good mix" is exactly what the filter keeps and the popover lists under "Mixes with": the
+    // same key, ±1, the relative and +2. A −2 drop ranks as high as +2 but is not on that list,
+    // so it reads as workable here instead of being praised in Next Up and dimmed in the list.
+    const clean = mixesWith(fromCode, toCode) && (tempoMatch === null || absPct <= 6);
 
-    if (meterMismatch || keyFit < 0.45 || (tempoMatch !== null && absPct > 8)) {
+    if (keyFit < 0.45 || (tempoMatch !== null && absPct > 8)) {
+      // A key or tempo that clashes is the thing to name, whatever the meter says.
       level = 'clash';
-      reason = meterMismatch ? 'meter' : keyFit < 0.45 ? 'key' : 'tempo';
-    } else if (mixesWith(fromCode, toCode) && (tempoMatch === null || absPct <= 6)) {
-      // "Good mix" is exactly what the filter keeps and the popover lists under "Mixes with": the
-      // same key, ±1, the relative and +2. A −2 drop ranks as high as +2 but is not on that list,
-      // so it reads as workable here instead of being praised in Next Up and dimmed in the list.
-      level = 'great';
+      reason = keyFit < 0.45 ? 'key' : 'tempo';
+    } else if (meterMismatch) {
+      // Spotify's time signature is noisy: it reports 3 or 5 for plenty of 4/4 tracks. So a
+      // different meter on its own never condemns a transition that is otherwise a good mix; it
+      // holds it at workable and asks the user to check. It only tips a transition into a clash
+      // when the key or the tempo was already no better than workable.
+      level = clean ? 'ok' : 'clash';
+      reason = 'meter';
     } else {
-      level = 'ok';
+      level = clean ? 'great' : 'ok';
     }
   }
 
@@ -289,10 +320,9 @@ export function assessTransition(from, to) {
     const factorTag = tempoFactorTag(tempoFactor);
     parts.push(`${sign}${pitchPct}%${factorTag}`);
   }
-  if (hasTimeSignatureMismatch(from, to)) {
-    const aSig = Math.round(from.time_signature ?? from.timeSignature);
-    const bSig = Math.round(to.time_signature ?? to.timeSignature);
-    parts.push(`${aSig}/4→${bSig}/4`);
+  if (meterMismatch) {
+    // Worded as something to check, not a fact: see the note on the meter above.
+    parts.push(`check the meter (${meterOf(from)}/4→${meterOf(to)}/4)`);
   }
 
   return {
@@ -316,13 +346,17 @@ const CLASH_WORD = {
   key: 'key clash',
   tempo: 'tempo clash',
 };
+const CHECK_METER_WORD = 'check the meter';
 
 /**
  * A transition in words, for Next Up and the set planner's seams: "good mix", "workable", or what
- * clashes ("key clash", "tempo clash", "meter clash"). A lone glyph ("!", "~") explained nothing.
+ * clashes ("key clash", "tempo clash", "meter clash"). A transition that would be a good mix but
+ * for a different time signature reads "check the meter": it sits at the workable level, and the
+ * words say what to do about it. A lone glyph ("!", "~") explained nothing.
  */
 export function transitionWord(assessment) {
   if (!assessment) return '';
   if (assessment.level === 'clash') return CLASH_WORD[assessment.reason] || LEVEL_WORD.clash;
+  if (assessment.level === 'ok' && assessment.reason === 'meter') return CHECK_METER_WORD;
   return LEVEL_WORD[assessment.level] || '';
 }

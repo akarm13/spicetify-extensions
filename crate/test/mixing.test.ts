@@ -9,6 +9,8 @@ import {
   mixableSet,
   mixesWith,
   pitchPercent,
+  prepareTrack,
+  scorePrepared,
   suggestScore,
   transitionWord,
 } from '../src/music/mixing.ts';
@@ -206,7 +208,7 @@ test('assessTransition classifies great, ok, clash, and unknown transitions', ()
   assert.equal(ok.level, 'ok');
   assert.equal(ok.move, 'diagonal −1');
 
-  // Tritone or large BPM jump or meter mismatch is clash.
+  // Tritone or large BPM jump is clash.
   assert.equal(
     assessTransition({ camelot: '8A', tempo: 124 }, { camelot: '2A', tempo: 124 }).level,
     'clash',
@@ -215,15 +217,9 @@ test('assessTransition classifies great, ok, clash, and unknown transitions', ()
     assessTransition({ camelot: '8A', tempo: 100 }, { camelot: '8A', tempo: 120 }).level,
     'clash',
   );
-  assert.equal(
-    assessTransition(
-      { camelot: '8A', tempo: 124, time_signature: 4 },
-      { camelot: '8A', tempo: 124, time_signature: 3 },
-    ).level,
-    'clash',
-  );
 
-  // The reason names what clashed, meter before key before tempo.
+  // The reason names what clashed: the key before the tempo, and either before the meter, which
+  // is the least reliable of the three.
   assert.equal(
     assessTransition({ camelot: '8A', tempo: 124 }, { camelot: '2A', tempo: 124 }).reason,
     'key',
@@ -237,7 +233,7 @@ test('assessTransition classifies great, ok, clash, and unknown transitions', ()
       { camelot: '8A', tempo: 147, time_signature: 3 },
       { camelot: '5B', tempo: 90, time_signature: 4 },
     ).reason,
-    'meter',
+    'key',
   );
   assert.equal(
     assessTransition({ camelot: '8A', tempo: 124 }, { camelot: '8A', tempo: 124 }).reason,
@@ -273,6 +269,66 @@ test('the verdict and the filter share one definition of what mixes', () => {
         { camelot: to, tempo: 124 },
       );
       assert.equal(level === 'great', mixesWith(from, to), `${from} → ${to}`);
+    }
+  }
+});
+
+test('a different time signature alone holds a transition at workable and asks for a check', () => {
+  const four = (extra) => ({ camelot: '8A', tempo: 124, time_signature: 4, ...extra });
+
+  // A perfect key and tempo match with a different meter used to be a clash. Spotify reports 3 or
+  // 5 for plenty of 4/4 tracks, so on its own it now caps the level at workable.
+  for (const signature of [3, 5]) {
+    const alone = assessTransition(four(), four({ time_signature: signature }));
+    assert.equal(alone.level, 'ok', `4/4 → ${signature}/4`);
+    assert.equal(alone.reason, 'meter');
+    assert.equal(transitionWord(alone), 'check the meter');
+    assert.ok(alone.summary.includes(`check the meter (4/4→${signature}/4)`), alone.summary);
+  }
+  // The same pair with matching or unknown meters is still a good mix, with nothing to check.
+  for (const to of [four(), four({ time_signature: null }), four({ time_signature: undefined })]) {
+    const plain = assessTransition(four(), to);
+    assert.equal(plain.level, 'great');
+    assert.equal(plain.reason, null);
+    assert.ok(!plain.summary.includes('meter'));
+  }
+
+  // It only tips a transition into a clash when the key or the tempo was already just workable.
+  const weakKey = assessTransition(four(), four({ camelot: '7B', time_signature: 3 }));
+  assert.equal(assessTransition(four(), four({ camelot: '7B' })).level, 'ok');
+  assert.equal(weakKey.level, 'clash');
+  assert.equal(weakKey.reason, 'meter');
+  assert.equal(transitionWord(weakKey), 'meter clash');
+
+  const weakTempo = assessTransition(four(), four({ tempo: 133, time_signature: 3 }));
+  assert.equal(assessTransition(four(), four({ tempo: 133 })).level, 'ok');
+  assert.equal(weakTempo.level, 'clash');
+  assert.equal(weakTempo.reason, 'meter');
+
+  // A key or tempo that clashes outright is what gets named, whatever the meter says.
+  assert.equal(assessTransition(four(), four({ camelot: '2A', time_signature: 3 })).reason, 'key');
+  assert.equal(assessTransition(four(), four({ tempo: 150, time_signature: 3 })).reason, 'tempo');
+
+  // The ranking penalty is unchanged: the meter still counts against a pair, lightly.
+  assert.ok(suggestScore(four(), four()) > suggestScore(four(), four({ time_signature: 3 })));
+});
+
+test('scorePrepared on prepared tracks is suggestScore on the tracks', () => {
+  const tracks = [
+    { camelot: '8A', tempo: 124, energy: 50, time_signature: 4 },
+    { camelot: ' 09b ', tempo: 62.4, energy: 80, time_signature: 3 },
+    { key: 9, mode: 0, tempo: 128.7 },
+    { camelot: null, tempo: null, energy: null },
+    {},
+  ];
+  for (const from of tracks) {
+    for (const to of tracks) {
+      for (const bias of ['steady', 'build', 'cooldown']) {
+        assert.equal(
+          scorePrepared(prepareTrack(from), prepareTrack(to), { bias }),
+          suggestScore(from, to, { bias }),
+        );
+      }
     }
   }
 });

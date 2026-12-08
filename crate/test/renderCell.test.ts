@@ -11,9 +11,9 @@ function createFakeElement(tagName) {
     dataset: {},
     tabIndex: -1,
     _text: '',
+    // Like the real DOM: an element's own text, then its children's.
     get textContent() {
-      if (this.children.length === 0) return this._text;
-      return this.children.map((c) => c.textContent).join('');
+      return this._text + this.children.map((c) => c.textContent).join('');
     },
     set textContent(v) {
       this._text = String(v ?? '');
@@ -182,7 +182,8 @@ test('renderCell omits missing BPM and undefined audio features instead of print
   assert.equal(chip.tabIndex, 0);
   assert.equal(chip.getAttribute('aria-pressed'), 'false');
   assert.equal(chip.dataset.camelot, '8A');
-  assert.equal(chip.dataset.crateTempo, '126');
+  // The chip carries the stored tempo for the filter and the popover; the row prints it whole.
+  assert.equal(chip.dataset.crateTempo, '126.4');
   assert.equal(chip.dataset.crateUri, 'spotify:track:xyz789');
   assert.equal(chip.dataset.crateSource, 'audio-features');
 
@@ -298,4 +299,126 @@ test('a row recycled into an episode or local file drops its track tag and its d
     assert.equal(row.classList.contains('crate-dimmed'), false);
     assert.equal(row.querySelector('.crate-info'), null);
   }
+});
+
+test('a real disagreement about the key marks the badge with a ?, in words as well, in every badge style', (t) => {
+  globalThis.document = {
+    createElement: (tag) => createFakeElement(tag),
+    querySelectorAll: () => [],
+  };
+  t.after(() => {
+    config.resetConfig({ keepBridge: false });
+    delete globalThis.document;
+  });
+
+  // A major (11B) at a decimal tempo; `alt` is what the other analysis said.
+  const base = { v: 5, source: 'audio-attributes-v2', keySource: 'attributes', key: 9, mode: 1 };
+  const row = (alt = {}) => renderCell({ ...base, tempo: 127.6, ...alt }, true);
+  const chipOf = (cell) => cell.querySelector('.crate-chip');
+  const markOf = (cell) => cell.querySelector('.crate-chip__mark');
+
+  const DISAGREES = { altKey: 1, altMode: 1 }; // D♭ major, 3B
+  const quiet = {
+    same: { altKey: 9, altMode: 1 },
+    relative: { altKey: 6, altMode: 0 },
+    fifth: { altKey: 4, altMode: 1 },
+    single: {},
+    invalid: { altKey: -1, altMode: -1 },
+  };
+
+  for (const style of ['filled', 'tinted', 'dot']) {
+    config.CONFIG.chipStyle = style;
+
+    const uncertain = row(DISAGREES);
+    const chip = chipOf(uncertain);
+    assert.ok(chip.className.includes(`crate-chip--${style}`));
+    assert.equal(chip.textContent, 'A (11B)?', style);
+    assert.equal(markOf(uncertain).textContent, '?');
+    assert.equal(markOf(uncertain).getAttribute('aria-hidden'), 'true');
+    assert.equal(chip.getAttribute('aria-label'), 'A (11B), key uncertain');
+    // The mark is one character in the badge; the tempo beside it is still a whole number.
+    assert.equal(uncertain.querySelector('.crate-bpm').textContent, '128 BPM');
+
+    for (const [name, alt] of Object.entries(quiet)) {
+      const cell = row(alt);
+      assert.equal(markOf(cell), null, `${style}: ${name} is not marked`);
+      assert.equal(chipOf(cell).textContent, 'A (11B)');
+      assert.equal(chipOf(cell).getAttribute('aria-label'), 'A (11B)');
+    }
+  }
+
+  // The mark follows whichever notation the badge shows.
+  config.CONFIG.chipStyle = 'filled';
+  config.CONFIG.key = false;
+  assert.equal(chipOf(row(DISAGREES)).textContent, '11B?');
+  config.CONFIG.key = true;
+  config.CONFIG.camelot = false;
+  assert.equal(chipOf(row(DISAGREES)).textContent, 'A?');
+  config.CONFIG.camelot = true;
+
+  // Switched off, the badge is exactly the ordinary one.
+  config.CONFIG.keyConfidence = false;
+  const off = row(DISAGREES);
+  assert.equal(markOf(off), null);
+  assert.equal(chipOf(off).textContent, 'A (11B)');
+  assert.equal(chipOf(off).getAttribute('aria-label'), 'A (11B)');
+
+  // A track with no key has nothing to be uncertain about.
+  config.CONFIG.keyConfidence = true;
+  const keyless = renderCell({ key: -1, mode: -1, tempo: 120, ...DISAGREES }, true);
+  assert.equal(markOf(keyless), null);
+  assert.equal(chipOf(keyless).textContent, 'XX');
+});
+
+test('the render signature changes with the second reading and with the setting, so the mark is redrawn', (t) => {
+  globalThis.document = {
+    createElement: (tag) => createFakeElement(tag),
+    querySelectorAll: () => [],
+  };
+  t.after(() => {
+    delete trackDb.sigalt1;
+    config.resetConfig({ keepBridge: false });
+    resetColumnState();
+    delete globalThis.document;
+  });
+
+  const info = { v: 5, source: 'audio-attributes-v2', key: 9, mode: 1, tempo: 128 };
+  const single = buildRenderSig('sig1', info);
+  const agrees = buildRenderSig('sig1', { ...info, altKey: 9, altMode: 1 });
+  const disagrees = buildRenderSig('sig1', { ...info, altKey: 1, altMode: 1 });
+  const otherMode = buildRenderSig('sig1', { ...info, altKey: 1, altMode: 0 });
+  assert.equal(new Set([single, agrees, disagrees, otherMode]).size, 4);
+  // The second tempo reading is the popover's business and draws nothing in the row.
+  assert.equal(buildRenderSig('sig1', { ...info, altTempo: 124.2 }), single);
+
+  // Turning the setting off bumps the config version, like any other setting.
+  const disagreeing = { ...info, altKey: 1, altMode: 1 };
+  config.CONFIG.keyConfidence = false;
+  config.saveConfig();
+  assert.notEqual(buildRenderSig('sig1', disagreeing), disagrees);
+  config.CONFIG.keyConfidence = true;
+  config.saveConfig();
+
+  // End to end: a row drawn from one reading is redrawn when the second arrives and disagrees.
+  config.CONFIG.playlist = true;
+  trackDb.sigalt1 = { ...info };
+  const track = createFakeElement('div');
+  track.setAttribute('data-uri', 'spotify:track:sigalt1');
+  track.closest = () => null;
+  track.querySelectorAll = () => [];
+
+  addInfoToTrack(track, false);
+  const before = track.dataset.crateVer;
+  trackDb.sigalt1 = { ...info, altKey: 1, altMode: 1 };
+  addInfoToTrack(track, false);
+  assert.notEqual(track.dataset.crateVer, before);
+});
+
+test('keyConfidence is a setting like its neighbours: on by default, a boolean, reset with the rest', () => {
+  assert.equal(config.DEFAULTS.keyConfidence, true);
+  config.loadConfig();
+  assert.equal(config.CONFIG.keyConfidence, true);
+  config.CONFIG.keyConfidence = false;
+  config.resetConfig({ keepBridge: false });
+  assert.equal(config.CONFIG.keyConfidence, true);
 });

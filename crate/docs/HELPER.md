@@ -21,10 +21,12 @@ You need a Tidal subscription.
 2. **Install the helper:**
 
    ```sh
-   uv tool install --python 3.13 "git+https://github.com/akarm13/spicetify-extensions#subdirectory=crate/bridge"
+   uv tool install --python 3.13 "git+https://github.com/akarm13/spicetify-extensions@v1.0.3#subdirectory=crate/bridge"
    ```
 
-   This puts `diaton-helper` on your PATH, with tiddl and mutagen bundled inside it.
+   This puts `diaton-helper` on your PATH, with tiddl and mutagen bundled inside it. The `@v1.0.3`
+   is the Diaton release the helper comes from: the two are released together, and the checklist in
+   settings always shows the command for the version of Diaton you have.
 
 3. **Sign in and start it:**
 
@@ -54,10 +56,45 @@ diaton-helper status                 # what is installed, and whether it is runn
 diaton-helper setup --dir ~/DJ/New   # save somewhere else
 diaton-helper autostart off          # stop starting at login
 diaton-helper run                    # run in this terminal instead
+diaton-helper restart                # restart the running helper, after an update
 ```
 
-To update: `uv tool upgrade diaton-helper`. To remove: `diaton-helper autostart off`, then
-`uv tool uninstall diaton-helper`.
+To remove: `diaton-helper autostart off`, then `uv tool uninstall diaton-helper`.
+
+## Updating
+
+Diaton updates itself through the Spicetify Marketplace; the helper only changes when you reinstall
+it. When a new version of Diaton needs a newer helper, **Settings → Downloads** shows a **Helper up
+to date** step with the two commands below, and the first download of a session says so too.
+Downloads keep working with the old helper in the meantime; what you miss are the download fixes in
+that release.
+
+1. **Install the helper that matches your Diaton**, using the command from settings. It is the
+   install command with `--reinstall`:
+
+   ```sh
+   uv tool install --reinstall --python 3.13 "git+https://github.com/akarm13/spicetify-extensions@v1.0.3#subdirectory=crate/bridge"
+   ```
+
+   `uv tool upgrade diaton-helper` does not do this: the helper is installed from a release tag, and
+   an upgrade stays on that tag.
+
+2. **Restart it.** Installing replaces the files, not the helper that is already running from the
+   old ones:
+
+   ```sh
+   diaton-helper restart
+   ```
+
+   On macOS and Linux this restarts the helper that starts at login and waits until the new version
+   answers. On Windows, or if you start the helper yourself with `diaton-helper run`, there is
+   nothing for it to restart: stop the running helper and start it again (on Windows, signing out
+   and back in does that). If `diaton-helper restart` is not recognised, step 1 has not installed
+   the new helper yet: run it again.
+
+Then choose **Check again** in settings. Your Tidal sign-in, your folder and your download history
+are kept. `diaton-helper status` tells you if the helper that is running is older than the one
+installed.
 
 ## What happens on a download
 
@@ -79,6 +116,7 @@ To update: `uv tool upgrade diaton-helper`. To remove: `diaton-helper autostart 
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | Download helper running: not done | Run `diaton-helper status`. If the command is not found, repeat step 2. If it is not running, `diaton-helper setup`. |
 | Signed in to Tidal: not done      | Click **Sign in to Tidal**, or run `diaton-helper login`.                                                            |
+| Helper up to date: not done       | Downloads still work. To get this release's fixes, follow [Updating](#updating).                                     |
 | tiddl installed: not done         | Reinstall: `uv tool install --reinstall ...` with the command from step 2.                                           |
 | ffmpeg for AIFF: not done         | Install ffmpeg, or switch the format to FLAC.                                                                        |
 

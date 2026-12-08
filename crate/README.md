@@ -18,13 +18,17 @@ token layer, and the theme's colours wherever Spicetify sets them. The reasoning
 Mixed In Key wheel, so they match the DJ software you already use. Hover or focus a badge for the
 scale popover:
 
-- the key in full with the tempo and its other reading (`128 BPM · 64 half-time`)
+- the key in full with the tempo to one decimal and its other reading (`127.6 BPM · 63.8 half-time`)
 - the scale on a one-octave keyboard, its notes spelled properly (`F♯ major` gets an `E♯`, not an
   `F`), with a copy button
 - the four keys it mixes with, each named by its move (−1, +1, relative, +2 energy); click one to
   show the tracks that mix with it
-- **Show matches** and **Build a set**, and an honest one-line note that the key is Spotify's
-  estimate, which is wrong about one track in six
+- **Show matches** and **Build a set**, and a line that says how far to trust the key. Spotify has
+  two analyses of every track, and Diaton keeps both: the note says whether they agree, or what the
+  other one says (the relative key, a fifth away, or something else entirely)
+
+When the two analyses really disagree, the badge in the row carries a small `?`. Turn that off under
+**Behaviour → Mark uncertain keys**.
 
 ### Filter by what mixes
 
@@ -40,7 +44,11 @@ many tracks match.
 Right-click a track → **Build a set from this track** opens a side panel that ranks the rest of the
 list by key fit, tempo and energy. **Add** queues a pick instead of interrupting what is playing,
 **Preview** plays it, and tracks already in the set are never suggested twice. Steer it with
-**Steady**, **Build** or **Cool down**, then:
+**Steady**, **Build** or **Cool down**, and ask for more with **Show more**.
+
+**Suggest from** widens the search beyond the page: Liked Songs, or any of your playlists. Choosing
+one loads nothing until you press **Load**, because it fetches key data for every track in it; a
+source longer than 2,000 tracks is read up to that many, and the panel says so. Then:
 
 - **Save as new playlist**: never touches the playlist you started from
 - export as **M3U8**, **Rekordbox XML** or **CSV**, with key and BPM included. Tracks the download
@@ -50,9 +58,13 @@ list by key fit, tempo and energy. **Add** queues a pick instead of interrupting
 ![The set builder ranking what follows the current track](img/set-builder.png)
 
 **Order this list as a set** sequences a whole playlist (or the tracks you selected) so each track
-mixes into the next, shaped as **Smooth**, **Warm-up → Peak** or **Peak → Cooldown**. It is read
-only: Diaton never reorders a playlist. Tracks Spotify has no key or BPM for cannot be placed; the
-panel says how many were left out and which.
+mixes into the next, shaped as **Smooth**, **Warm-up → Peak** or **Peak → Cooldown**. The order is
+yours to change: drag a row, or press Alt+↑ / Alt+↓ on it, and the transitions are re-scored as you
+go. **Start here** and **End here** pin the ends, and **Lock in place** holds a track where it is.
+Once you have moved something Diaton leaves your order alone until you press **Re-order**, which
+works around whatever is pinned or locked. Diaton never reorders the playlist itself: the result is
+queued, saved as a new playlist or exported. Tracks Spotify has no key or BPM for cannot be placed;
+the panel says how many were left out and which.
 
 ### Now playing and what's next
 
@@ -108,13 +120,14 @@ carry over, but the file has a new name. Remove the old one with `spicetify conf
 
 Profile menu → **Diaton settings**. Changes apply straight away, with no reload.
 
-| Section     | What is there                                                                                            |
-| ----------- | -------------------------------------------------------------------------------------------------------- |
-| Display     | Column on or off, own column or docked, width, Now Playing and its placement, recommendations            |
-| Fields      | Key, Camelot, BPM, energy, popularity, year, loudness, time signature, and the older analysis fields     |
-| Behaviour   | Badge style (filled, tinted or dot), scale popover, stepping aside for Spotify's own BPM and Key columns |
-| Downloads   | Setup checklist, FLAC or AIFF, recent downloads, and a remote bridge under Advanced                      |
-| Maintenance | Clear cached track data, reset settings                                                                  |
+| Section     | What is there                                                                                             |
+| ----------- | --------------------------------------------------------------------------------------------------------- |
+| Display     | Column on or off, own column or docked, width, Now Playing and its placement, recommendations             |
+| Fields      | Key, Camelot, BPM, energy, popularity, year, loudness, time signature, and the older analysis fields      |
+| Status      | Whether key data is working, and why not when it is not, with **Copy diagnostics** for bug reports        |
+| Behaviour   | Badge style, scale popover, marking uncertain keys, stepping aside for Spotify's own BPM and Key columns  |
+| Downloads   | Setup checklist (and an update step when the helper is older than Diaton), FLAC or AIFF, recent downloads |
+| Maintenance | Clear cached track data, reset settings                                                                   |
 
 With the local helper, files are written straight into `~/Music/Diaton` (change it with
 `diaton-helper setup --dir`), and recent downloads have a **Show** button that opens the folder.
@@ -129,7 +142,8 @@ whose signed link works in any browser for an hour.
 
 Key and tempo come from the `AUDIO_ATTRIBUTES_V2` trait, the data Spotify's own mixing view reads,
 so Diaton's column agrees with Spotify's. The older `audio-features` endpoint fills in what that
-lacks, along with energy and the other descriptors. Results are cached on your machine (memory plus
+lacks, along with energy and the other descriptors, and its key and tempo are kept as a second
+opinion: whether the two agree is the only measure of confidence there is. Results are cached on your machine (memory plus
 IndexedDB). A track Spotify has no data for is not asked about again for 24 hours; a request that
 merely failed is not remembered that way and is tried again. Diaton backs off when Spotify
 rate-limits it. Nothing is sent anywhere except Spotify

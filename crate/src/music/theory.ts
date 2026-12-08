@@ -185,17 +185,76 @@ export function keyName(key, mode) {
  * alternate that is still inside a plausible range, so the interface can show the ambiguity rather
  * than pick silently.
  */
-export function tempoReadings(tempo) {
+export function tempoReadings(tempo, { precise = false }: any = {}) {
   if (!Number.isFinite(tempo) || tempo <= 0) return { bpm: null, alternate: null };
-  const bpm = Math.round(tempo);
-  if (bpm <= 0) return { bpm: null, alternate: null };
+  const whole = Math.round(tempo);
+  if (whole <= 0) return { bpm: null, alternate: null };
+
+  // `precise` is the popover's reading: one decimal when the stored tempo has one, because 127.6 and
+  // 128 are different places on a pitch fader. A whole tempo reads exactly as it does everywhere
+  // else, so "128 BPM · 64 half-time" stays that and 143 still halves to 72, not 71.5.
+  const exact = precise && !Number.isInteger(roundTenth(tempo));
+  const shown = (value) => (exact ? roundTenth(value) : Math.round(value));
+  const bpm = shown(tempo);
 
   // One alternate, and only when it lands in a range a DJ would actually play: the half of anything
   // from 120 up, the double of anything under 90. Between 90 and 120 there is no useful ambiguity,
-  // and offering "200 double-time" for a 100 BPM track would be a maths lesson, not a hint.
-  if (bpm >= 120) return { bpm, alternate: { bpm: Math.round(tempo / 2), label: 'half-time' } };
-  if (bpm < 90) return { bpm, alternate: { bpm: Math.round(tempo * 2), label: 'double-time' } };
+  // and offering "200 double-time" for a 100 BPM track would be a maths lesson, not a hint. The
+  // range is judged on the whole number, so both readings always agree about which alternate exists.
+  if (whole >= 120) return { bpm, alternate: { bpm: shown(tempo / 2), label: 'half-time' } };
+  if (whole < 90) return { bpm, alternate: { bpm: shown(tempo * 2), label: 'double-time' } };
   return { bpm, alternate: null };
+}
+
+function roundTenth(value) {
+  return Math.round(value * 10) / 10;
+}
+
+/**
+ * How Spotify's two analyses of a track compare on its key.
+ *
+ * Neither analysis reports a confidence, so whether they agree is the only confidence signal there
+ * is. The classes are the ways two key detectors actually differ:
+ *
+ * - `same`: both say the same key.
+ * - `relative`: relative major and minor (8A and 8B), the same seven notes read from a different
+ *   tonic. Harmless for mixing.
+ * - `fifth`: one step round the wheel with the same letter, a key and its dominant or subdominant.
+ *   The classic detector confusion, and the two keys still mix.
+ * - `other`: a real disagreement. Nothing says which reading is right.
+ * - `single`: only one analysis has a key, so there is nothing to compare.
+ */
+export function classifyKeyReadings(key, mode, altKey, altMode) {
+  const code = camelotFromKey(key, mode);
+  const other = camelotFromKey(altKey, altMode);
+  if (!code || !other) return 'single';
+  if (code === other) return 'same';
+
+  const number = parseInt(code, 10);
+  const otherNumber = parseInt(other, 10);
+  if (number === otherNumber) return 'relative';
+  if (code.slice(-1) !== other.slice(-1)) return 'other';
+  const steps = (otherNumber - number + 12) % 12;
+  return steps === 1 || steps === 11 ? 'fifth' : 'other';
+}
+
+/**
+ * How the two analyses compare on tempo, described from the first reading's side.
+ *
+ * `same` within `tolerance` BPM; `double` when the other reading is twice this one and `half` when
+ * it is half of it, which is one pulse counted two ways and not a disagreement; `other` for
+ * anything else; `single` when only one reading exists. Half and double are measured at the slower
+ * of the two tempos, so 64 against 127.5 is as close a match as 127.5 against 128.5.
+ */
+export function classifyTempoReadings(tempo, altTempo, tolerance = 1) {
+  const valid = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
+  if (!valid(tempo) || !valid(altTempo)) return 'single';
+  // Tenths are not exact in binary (127.4 - 126.4 is a hair over 1), so the edge gets a hair back.
+  const near = (a, b) => Math.abs(a - b) <= tolerance + 1e-9;
+  if (near(tempo, altTempo)) return 'same';
+  if (near(tempo, altTempo / 2)) return 'double';
+  if (near(tempo / 2, altTempo)) return 'half';
+  return 'other';
 }
 
 /** The seven notes of the scale, spelled diatonically (one letter per degree). */

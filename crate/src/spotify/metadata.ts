@@ -21,6 +21,7 @@ import {
   idb,
   isNegativeExpired,
   isNegativeMiss,
+  roundTempo,
   setNegativeMiss,
   trackDb,
 } from '../data/trackCache.ts';
@@ -32,6 +33,7 @@ import {
   resetExtendedMetadataBackoff,
 } from './client.ts';
 import { EXTENSION_KIND } from './protobuf.ts';
+import { recordSourceError, recordSourceOk } from '../data/health.ts';
 import { fetchAudioAttributesSingle, getAudioAttributesDetailed } from './audioAttributes.ts';
 
 export { fetchAudioAttributesSingle };
@@ -183,6 +185,7 @@ async function getFeaturesForChunk(chunk, { signal }: any = {}) {
       `https://spclient.wg.spotify.com/audio-attributes/v1/audio-features?ids=${chunk.join(',')}`,
       { signal },
     );
+    recordSourceOk('audioFeatures');
     if (Array.isArray(response?.audio_features)) {
       return {
         features: response.audio_features.map((features, index) =>
@@ -196,11 +199,13 @@ async function getFeaturesForChunk(chunk, { signal }: any = {}) {
     if (error?.name === 'AbortError') return { features: [], answered: false };
     if (CIRCUIT_TRIP_STATUSES.has(error?.status)) {
       tripAudioFeaturesCircuit(error.status, error.retryAfterMs);
+      recordSourceError('audioFeatures', error, audioFeaturesBlockedUntil);
       console.warn(
         `Diaton: audio-features returned ${error.status}; switching to AUDIO_ATTRIBUTES_V2`,
       );
       return { features: [], answered: isAudioFeaturesGone() };
     }
+    recordSourceError('audioFeatures', error);
     console.warn('Diaton: batch audio features request failed:', error);
     return { features: [], answered: false };
   }
@@ -258,6 +263,33 @@ export function isInfoComplete(info, now: number = Date.now()) {
   return false;
 }
 
+/**
+ * The key `source` gave when `prev` was written, wherever that record keeps it: as the key it
+ * shows, or as the reading that lost. Null when the record has none from that source, or cannot
+ * say where its key came from.
+ *
+ * A record written before provenance was kept still has its `source` label, and that label follows
+ * the key. `audio-features` there can only mean the key came from audio-features; the other label
+ * was also carried forward from older records, so it is not taken as proof of anything.
+ */
+function previousKeyReading(prev, source) {
+  if (!prev) return null;
+  const origin = prev.keySource ?? (prev.source === 'audio-features' ? 'features' : null);
+  if (!origin) return null;
+  const reading =
+    origin === source
+      ? { key: prev.key, mode: prev.mode }
+      : { key: prev.altKey, mode: prev.altMode };
+  return hasValidKey(reading) ? reading : null;
+}
+
+/** The tempo `source` gave when `prev` was written; see `previousKeyReading`. */
+function previousTempoReading(prev, source) {
+  if (!prev?.tempoSource) return null;
+  const reading = { tempo: prev.tempoSource === source ? prev.tempo : prev.altTempo };
+  return hasValidTempo(reading) ? reading.tempo : null;
+}
+
 function mergeTrackRecord(id, existing, feature, attr, meta, now) {
   const prev = existing && !isNegativeMiss(existing) ? existing : null;
 
@@ -296,30 +328,59 @@ function mergeTrackRecord(id, existing, feature, attr, meta, now) {
     };
   }
 
-  // Never overwrite a previously known valid key or tempo with missing/-1 values.
-  if (!hasValidKey(merged) && hasValidKey(prev)) {
-    merged.key = prev.key;
-    merged.mode = prev.mode;
-    if (prev.keySource) merged.keySource = prev.keySource;
-  }
-  if (!hasValidTempo(merged) && hasValidTempo(prev)) {
-    merged.tempo = prev.tempo;
-    if (prev.tempoSource) merged.tempoSource = prev.tempoSource;
-  }
+  // What each source says: its answer in this fetch, or the one it gave last time. A source that
+  // has nothing now never erases what it said before, so a known key or tempo is not overwritten
+  // with a missing or -1 value.
+  const fresh = feature ? merged : null;
+  const featuresKey = hasValidKey(fresh)
+    ? { key: fresh.key, mode: fresh.mode }
+    : previousKeyReading(prev, 'features');
+  const attributesKey = hasValidKey(attr)
+    ? { key: attr.key, mode: attr.mode }
+    : previousKeyReading(prev, 'attributes');
+  const featuresTempo = hasValidTempo(fresh) ? fresh.tempo : previousTempoReading(prev, 'features');
+  const attributesTempo = hasValidTempo(attr)
+    ? roundTempo(attr.tempo)
+    : previousTempoReading(prev, 'attributes');
 
   // AUDIO_ATTRIBUTES_V2 is Spotify's current analysis, the key and BPM its own Mix view shows, so it
   // wins wherever it has a value. audio-features (the Echo Nest-era endpoint) disagreed with it on
   // most tracks, and fills in only what it lacks, along with energy and the other descriptors.
-  if (attr) {
-    if (hasValidKey(attr)) {
-      merged.key = attr.key;
-      merged.mode = attr.mode;
-      merged.keySource = 'attributes';
+  //
+  // The reading that lost is kept as `altKey`/`altMode` and `altTempo`. Neither source reports a
+  // confidence, so whether the two agree is the only confidence signal there is.
+  delete merged.altKey;
+  delete merged.altMode;
+  if (attributesKey) {
+    merged.key = attributesKey.key;
+    merged.mode = attributesKey.mode;
+    merged.keySource = 'attributes';
+    if (featuresKey) {
+      merged.altKey = featuresKey.key;
+      merged.altMode = featuresKey.mode;
     }
-    if (hasValidTempo(attr)) {
-      merged.tempo = Math.round(attr.tempo);
-      merged.tempoSource = 'attributes';
-    }
+  } else if (featuresKey) {
+    merged.key = featuresKey.key;
+    merged.mode = featuresKey.mode;
+    merged.keySource = 'features';
+  } else if (hasValidKey(prev)) {
+    // A record written before provenance was kept: the value stands, with no origin of its own.
+    merged.key = prev.key;
+    merged.mode = prev.mode;
+    delete merged.keySource;
+  }
+
+  delete merged.altTempo;
+  if (attributesTempo) {
+    merged.tempo = attributesTempo;
+    merged.tempoSource = 'attributes';
+    if (featuresTempo) merged.altTempo = featuresTempo;
+  } else if (featuresTempo) {
+    merged.tempo = featuresTempo;
+    merged.tempoSource = 'features';
+  } else if (hasValidTempo(prev)) {
+    merged.tempo = prev.tempo;
+    delete merged.tempoSource;
   }
 
   // Always preserve kind-10 metadata even when audio-features failed.
@@ -543,7 +604,8 @@ export async function getTrackInfo(id, { signal }: any = {}) {
 
 /**
  * Lazy single-track source comparison for the key popover: checks `AUDIO_ATTRIBUTES_V2` on demand
- * and reports whether it agrees with the cached key/tempo.
+ * and reports whether it agrees with the cached key/tempo. Only needed for a record that has a
+ * single reading; one with both already says whether they agree.
  */
 export async function getTrackSourceComparison(id, { signal }: any = {}) {
   if (!id) return null;
@@ -553,9 +615,11 @@ export async function getTrackSourceComparison(id, { signal }: any = {}) {
     cached && attributes && hasValidKey(cached) && hasValidKey(attributes)
       ? cached.key === attributes.key && cached.mode === attributes.mode
       : null;
+  // In tenths of a BPM, like the tempos themselves: rounding each side first hid a real difference
+  // (127.4 against 127.6 read as 1) and invented none where there was one (127.5 against 128.4).
   const tempoDiff =
     cached && attributes && hasValidTempo(cached) && hasValidTempo(attributes)
-      ? Math.abs(Math.round(cached.tempo) - Math.round(attributes.tempo))
+      ? Math.round(Math.abs(cached.tempo - attributes.tempo) * 10) / 10
       : null;
 
   // Keep the reading: it is the better source, and dropping it would leave the row showing the older

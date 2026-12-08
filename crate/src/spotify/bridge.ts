@@ -1,4 +1,5 @@
 import { CONFIG } from '../config.ts';
+import { VERSION } from '../version.ts';
 import { buildRequestSignal } from './client.ts';
 
 /**
@@ -11,9 +12,24 @@ import { buildRequestSignal } from './client.ts';
 export const LOCAL_HELPER_URL = 'http://127.0.0.1:8787';
 export const HELPER_GUIDE_URL =
   'https://github.com/akarm13/spicetify-extensions/blob/main/crate/docs/HELPER.md';
-export const HELPER_INSTALL_COMMAND =
-  'uv tool install --python 3.13 "git+https://github.com/akarm13/spicetify-extensions#subdirectory=crate/bridge"';
+export const BRIDGE_UPDATE_GUIDE_URL =
+  'https://github.com/akarm13/spicetify-extensions/blob/main/crate/docs/BRIDGE.md#updating';
+// The helper and the extension are released together under one version, and a release is tagged
+// `v<version>`. Installing from that tag, not from `main`, gives this copy of Diaton the helper it
+// was released with, whichever of the two the user happens to update first.
+const HELPER_SOURCE = `git+https://github.com/akarm13/spicetify-extensions@v${VERSION}#subdirectory=crate/bridge`;
+export const HELPER_INSTALL_COMMAND = `uv tool install --python 3.13 "${HELPER_SOURCE}"`;
+/** The same install, replacing whatever version is there. Also what repairs a broken install. */
+export const HELPER_UPDATE_COMMAND = `uv tool install --reinstall --python 3.13 "${HELPER_SOURCE}"`;
 export const HELPER_SETUP_COMMAND = 'diaton-helper setup';
+/** Installing replaces the files, not the helper already running from them. */
+export const HELPER_RESTART_COMMAND = 'diaton-helper restart';
+/**
+ * The oldest helper that has every download fix this version of Diaton relies on. Raise it in a
+ * release that changes the helper in a way the extension depends on; it can never be newer than
+ * `VERSION`, since that is the helper the commands above install.
+ */
+export const MIN_HELPER_VERSION = '1.0.3';
 export const UV_INSTALL_URL = 'https://docs.astral.sh/uv/getting-started/installation/';
 export const FFMPEG_URL = 'https://ffmpeg.org/download.html';
 
@@ -32,6 +48,75 @@ const DEFAULT_MAX_TRANSIENT_ERRORS = 3;
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+/** `[major, minor, patch]` from "1.0.3", "v1.2" or "1.0.3-rc1"; null when it is not a version. */
+export function parseVersion(raw): [number, number, number] | null {
+  if (typeof raw !== 'string') return null;
+  // Up to three numbers, then at most a pre-release or build tag ("-rc1", "+local", ".dev2").
+  const match =
+    /^v?(\d{1,6})(?:\.(\d{1,6}))?(?:\.(\d{1,6}))?(?:[-+][0-9A-Za-z.+-]*|\.[A-Za-z][0-9A-Za-z.+-]*)?$/.exec(
+      raw.trim(),
+    );
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)];
+}
+
+/** Negative, zero or positive as `a` is older than, the same as or newer than `b`; null if either is unreadable. */
+export function compareVersions(a, b) {
+  const left = parseVersion(a);
+  const right = parseVersion(b);
+  if (!left || !right) return null;
+  for (let i = 0; i < 3; i += 1) {
+    if (left[i] !== right[i]) return left[i] - right[i];
+  }
+  return 0;
+}
+
+/**
+ * Whether a helper reporting `version` is new enough. A version that is missing or cannot be read
+ * counts as out of date: every helper that has the fixes also says which version it is.
+ */
+export function helperVersionState(version, minimum: any = MIN_HELPER_VERSION) {
+  const order = compareVersions(version, minimum);
+  const reported = typeof version === 'string' ? version.trim() : '';
+  if (order === null) {
+    return { state: 'unknown', ok: false, installed: null, reported, needed: minimum };
+  }
+  return {
+    state: order < 0 ? 'outdated' : 'current',
+    ok: order >= 0,
+    installed: reported.replace(/^v/, ''),
+    reported,
+    needed: minimum,
+  };
+}
+
+/**
+ * The sentences for a helper that is not new enough: what is installed, what is needed, and that
+ * nothing is broken. `short` is the one-line form for a notification, which also says where to go.
+ */
+export function helperVersionMessage(version, { local = true, short = false }: any = {}) {
+  const check = version?.state ? version : helperVersionState(version);
+  if (check.ok) return '';
+  const noun = local ? 'helper' : 'bridge';
+  const where = local
+    ? 'To update it: Diaton settings → Downloads.'
+    : 'To update it, see "Updating" in docs/BRIDGE.md.';
+
+  if (short) {
+    const which =
+      check.state === 'unknown'
+        ? `its version could not be read; Diaton needs ${check.needed}`
+        : `${check.installed}; Diaton needs ${check.needed}`;
+    return `The download ${noun} is out of date (${which}). Downloads still work. ${where}`;
+  }
+
+  const found =
+    check.state === 'unknown'
+      ? `The ${noun}'s version could not be read, so Diaton is treating it as older than the ${check.needed} it needs.`
+      : `The ${noun} is version ${check.installed}; this version of Diaton needs ${check.needed} or newer.`;
+  return `${found} Downloads still work, but fixes in this version of Diaton need the newer ${noun}.`;
+}
 
 /** The configured remote bridge, or the local helper when no URL is set. */
 export function helperEndpoint(endpoint: any = CONFIG.endpoint) {
@@ -470,6 +555,13 @@ export async function fetchFile(job, { signal }: any = {}) {
   }
 }
 
+let lastHelper: { version: string | null; kind: 'helper' | 'bridge' } | null = null;
+
+/** The helper or bridge that last answered a status check, for the diagnostics; null before one has. */
+export function knownHelper() {
+  return lastHelper;
+}
+
 /**
  * What downloads still need, in order, for the setup checklist and for routing a right-click
  * Download to it. Each step says whether it is done; `ready` is true when every required one is.
@@ -491,6 +583,18 @@ export async function helperStatus({
       detail: reachable ? `Version ${payload.version || 'unknown'}` : result.error || '',
     },
   ];
+  const version = reachable ? helperVersionState(payload.version) : null;
+  if (reachable) lastHelper = { version: version.installed, kind: local ? 'helper' : 'bridge' };
+  if (version && !version.ok) {
+    // Advisory: it is shown as something to do, and never stops a download.
+    steps.push({
+      id: 'version',
+      ok: false,
+      advisory: true,
+      label: local ? 'Helper up to date' : 'Bridge up to date',
+      detail: helperVersionMessage(version, { local }),
+    });
+  }
   if (reachable) {
     steps.push({
       id: 'tiddl',
@@ -508,12 +612,14 @@ export async function helperStatus({
     }
   }
 
-  const ready = steps.every((step) => step.ok);
+  const ready = steps.every((step) => step.ok || step.advisory);
   return {
     local,
     reachable,
     ready,
     steps,
+    version,
+    outdated: Boolean(version && !version.ok),
     folder: payload.download_root || null,
     savesLocally: local || payload.mode === 'local',
     payload,

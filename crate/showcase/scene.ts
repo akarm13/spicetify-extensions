@@ -15,6 +15,7 @@ import { CACHE_SCHEMA_VERSION, trackDb } from '../src/data/trackCache.ts';
 import { camelotFromKey, keyName } from '../src/music/theory.ts';
 import { MARK_SVG } from '../src/ui/icon.ts';
 import { openSettings } from '../src/ui/settings.ts';
+import { VERSION } from '../src/version.ts';
 
 function h(tag: string, className = '', text?: string) {
   const node = document.createElement(tag);
@@ -33,6 +34,12 @@ function seedCache() {
       key: track.key,
       mode: track.mode,
       tempo: track.tempo,
+      // Both analyses, in agreement: a record without them would send the popover to the network.
+      keySource: 'attributes',
+      tempoSource: 'attributes',
+      altKey: track.key,
+      altMode: track.mode,
+      altTempo: track.tempo,
       energy: track.energy,
       danceability: 70,
       popularity: 50,
@@ -234,7 +241,8 @@ async function run() {
       (globalThis as any).showcaseHelper = {
         health: {
           ok: true,
-          version: '1.0.0',
+          // The helper that ships with this build, so the checklist shows the up-to-date state.
+          version: VERSION,
           mode: 'local',
           tiddl_available: true,
           tidal_signed_in: true,

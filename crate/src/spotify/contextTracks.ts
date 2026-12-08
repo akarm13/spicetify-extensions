@@ -16,7 +16,19 @@ const MAX_PAGES = 100;
 // Leading tracks compared to tell a repeated first page from a track that merely recurs.
 const HEAD_SAMPLE = 5;
 
+/**
+ * The most tracks loaded from a source other than the page: its 2,000 most recently added. Key data
+ * is fetched for every one of them, a hundred to a request, so an uncapped library of tens of
+ * thousands would be hundreds of requests for suggestions nobody scrolls to.
+ */
+export const SOURCE_TRACK_CAP = 2000;
+/** The URI Liked Songs goes by as a source. */
+export const LIKED_SONGS_URI = 'spotify:collection:tracks';
+// Loaded sources kept for reuse. Each is up to SOURCE_TRACK_CAP tracks, so only the last few.
+const MAX_CACHED_SOURCES = 3;
+
 let cache = null; // { key, tracks }
+const sourceCache = new Map(); // uri -> tracks
 
 function throwIfAborted(signal) {
   if (signal?.aborted) {
@@ -52,11 +64,17 @@ function normalise(item, fallbackAlbum: any = '') {
 /**
  * Paginate any Spotify Platform list API (`getContents`, `getPlaylist`, `getTracks`) beyond its
  * default 50-item window, guarding against APIs that ignore `offset`.
+ *
+ * `max` caps how many items come back, and the returned array's `total` says how many the list
+ * holds, so a caller can tell when the cap applied. With `fromEnd` the cap keeps the end of the
+ * list, not the start, for lists whose newest tracks are last.
  */
-async function paginate(fetchPage, { signal }: any = {}) {
-  const all = [];
+async function paginate(fetchPage, { signal, max = Infinity, fromEnd = false }: any = {}) {
+  let all = [];
   let offset = 0;
-  let firstPage = null; // { length, head }
+  let firstPage = null; // { length, head, items }
+  let known = null;
+  let skippedAhead = false;
 
   for (let page = 0; page < MAX_PAGES; page += 1) {
     throwIfAborted(signal);
@@ -71,24 +89,36 @@ async function paginate(fetchPage, { signal }: any = {}) {
     // must all match.
     const head = items.slice(0, HEAD_SAMPLE).map((item) => (item?.track ?? item)?.uri ?? null);
     if (page === 0) {
-      firstPage = { length: items.length, head };
+      firstPage = { length: items.length, head, items };
     } else if (
       items.length === firstPage.length &&
       head.some(Boolean) &&
       head.every((uri, index) => uri === firstPage.head[index])
     ) {
-      // Underlying API ignored `offset` and returned page 0 again; stop rather than looping.
+      // Underlying API ignored `offset` and returned page 0 again; stop rather than looping. If
+      // that was the answer to skipping ahead, the first page is all this API will ever give.
+      if (skippedAhead && all.length === 0) all = firstPage.items.slice();
       break;
     }
-
-    all.push(...items);
-    offset += items.length;
 
     const total = Number.isFinite(result?.totalLength)
       ? result.totalLength
       : Number.isFinite(result?.total)
         ? result.total
         : null;
+    if (total != null) known = total;
+
+    // The newest tracks of a long list are at its end: learn the length from the first page, then
+    // start again from where the last `max` begin.
+    if (page === 0 && fromEnd && total != null && total > max) {
+      offset = total - max;
+      skippedAhead = true;
+      continue;
+    }
+
+    all.push(...items);
+    offset += items.length;
+    if (all.length >= max) break;
 
     if (total != null) {
       if (offset >= total) break;
@@ -97,7 +127,59 @@ async function paginate(fetchPage, { signal }: any = {}) {
     }
   }
 
-  return all;
+  const out: any = all.length > max ? all.slice(0, max) : all;
+  out.total = Math.max(known ?? 0, out.length);
+  return out;
+}
+
+/** Carry `total` (how many the source holds) and whether the cap cut it, onto the mapped list. */
+function withTotal(tracks, items) {
+  Object.defineProperty(tracks, 'total', { value: items.total });
+  Object.defineProperty(tracks, 'capped', { value: items.total > items.length });
+  return tracks;
+}
+
+/** A playlist's tracks, whichever listing call this client has; null when it has neither. */
+async function playlistTracks(uri, options: any = {}) {
+  const api = Spicetify?.Platform?.PlaylistAPI;
+  let fetchPage = null;
+  if (typeof api?.getContents === 'function') {
+    fetchPage = async (offset, limit) => {
+      const res = await api.getContents(uri, { offset, limit });
+      return {
+        items: res?.items ?? [],
+        totalLength: res?.totalLength ?? res?.total,
+      };
+    };
+  } else if (typeof api?.getPlaylist === 'function') {
+    fetchPage = async (offset, limit) => {
+      const playlist = await api.getPlaylist(uri, { offset, limit });
+      const contents = playlist?.contents ?? playlist;
+      return {
+        items: contents?.items ?? [],
+        totalLength: contents?.totalLength ?? contents?.total,
+      };
+    };
+  }
+  if (!fetchPage) return null;
+  const items = await paginate(fetchPage, options);
+  return withTotal(items.map((item) => normalise(item)).filter(Boolean), items);
+}
+
+/** Liked Songs, newest first as the client lists them; null when this client cannot list them. */
+async function likedTracks(options: any = {}) {
+  const platform = Spicetify?.Platform;
+  const api = platform?.LibraryAPI ?? platform?.CollectionAPI;
+  if (typeof api?.getTracks !== 'function') return null;
+  const items = await paginate(async (offset, limit) => {
+    const result = await api.getTracks({ offset, limit });
+    if (Array.isArray(result)) return { items: result, totalLength: result.length };
+    return {
+      items: result?.items ?? [],
+      totalLength: result?.totalLength ?? result?.total,
+    };
+  }, options);
+  return withTotal(items.map((item) => normalise(item)).filter(Boolean), items);
 }
 
 /** Tracks straight from the client for the page we are on, or [] when the page is unsupported. */
@@ -106,35 +188,8 @@ async function fromClient(pathname, { signal }: any = {}) {
   const [, kind, id] = pathname.split('/');
 
   if (kind === 'playlist' && id) {
-    const uri = `spotify:playlist:${id}`;
-    if (platform.PlaylistAPI?.getContents) {
-      const items = await paginate(
-        async (offset, limit) => {
-          const res = await platform.PlaylistAPI.getContents(uri, { offset, limit });
-          return {
-            items: res?.items ?? [],
-            totalLength: res?.totalLength ?? res?.total,
-          };
-        },
-        { signal },
-      );
-      return items.map((item) => normalise(item)).filter(Boolean);
-    }
-
-    if (platform.PlaylistAPI?.getPlaylist) {
-      const items = await paginate(
-        async (offset, limit) => {
-          const playlist = await platform.PlaylistAPI.getPlaylist(uri, { offset, limit });
-          const contents = playlist?.contents ?? playlist;
-          return {
-            items: contents?.items ?? [],
-            totalLength: contents?.totalLength ?? contents?.total,
-          };
-        },
-        { signal },
-      );
-      return items.map((item) => normalise(item)).filter(Boolean);
-    }
+    const tracks = await playlistTracks(`spotify:playlist:${id}`, { signal });
+    if (tracks) return tracks;
   }
 
   if (kind === 'album' && id && platform.AlbumAPI?.getAlbum) {
@@ -148,21 +203,8 @@ async function fromClient(pathname, { signal }: any = {}) {
   }
 
   if (pathname === '/collection/tracks') {
-    const api = platform.LibraryAPI ?? platform.CollectionAPI;
-    if (api?.getTracks) {
-      const items = await paginate(
-        async (offset, limit) => {
-          const result = await api.getTracks({ offset, limit });
-          if (Array.isArray(result)) return { items: result, totalLength: result.length };
-          return {
-            items: result?.items ?? [],
-            totalLength: result?.totalLength ?? result?.total,
-          };
-        },
-        { signal },
-      );
-      return items.map((item) => normalise(item)).filter(Boolean);
-    }
+    const tracks = await likedTracks({ signal });
+    if (tracks) return tracks;
   }
 
   return [];
@@ -218,9 +260,25 @@ export async function loadContextTracks({ onProgress, signal }: any = {}) {
   const renderedOnly = tracks.length === 0;
   if (renderedOnly) tracks = fromDom();
 
+  const { enriched, settled } = await withTrackInfo(tracks, { onProgress, signal });
+  // Said outright, so a caller that needs the whole list (a count, say) never has to guess from the
+  // shape of the tracks whether it got one. Not enumerable: the array still spreads and maps as-is.
+  Object.defineProperty(enriched, 'renderedOnly', { value: renderedOnly });
+
+  if (settled) cache = { key: pathname, tracks: enriched };
+  return enriched;
+}
+
+/**
+ * De-duplicate a track list and give each track its key/tempo record as `info` (null when Spotify
+ * has none), fetching what the cache lacks in batches. `settled` is false when a batch failed or a
+ * track came back with neither a record nor a "Spotify has nothing" marker: caching the list then
+ * would keep it missing until the page changes, so only a settled list should be kept.
+ */
+async function withTrackInfo(list, { onProgress, signal }: any = {}) {
   // De-duplicate: the same track can appear twice in a playlist.
   const seen = new Set();
-  tracks = tracks.filter((track) => (seen.has(track.uri) ? false : seen.add(track.uri)));
+  const tracks = list.filter((track) => (seen.has(track.uri) ? false : seen.add(track.uri)));
 
   const infoById = new Map();
   for (const track of tracks) {
@@ -250,15 +308,99 @@ export async function loadContextTracks({ onProgress, signal }: any = {}) {
   onProgress?.({ done: missing.length, total: missing.length });
 
   const enriched: any = tracks.map((track) => ({ ...track, info: infoById.get(track.id) ?? null }));
-  // Said outright, so a caller that needs the whole list (a count, say) never has to guess from the
-  // shape of the tracks whether it got one. Not enumerable: the array still spreads and maps as-is.
-  Object.defineProperty(enriched, 'renderedOnly', { value: renderedOnly });
+  const settled =
+    !hadBatchError &&
+    infoById.size > 0 &&
+    enriched.every((track) => track.info || hasActiveNegativeMiss(track.id));
+  return { enriched, settled };
+}
 
-  // A track with no record and no "Spotify has nothing" marker is one whose request failed. Caching
-  // the list then would keep it missing until the page changes, so only a settled list is kept.
-  const settled = enriched.every((track) => track.info || hasActiveNegativeMiss(track.id));
-  if (!hadBatchError && settled && infoById.size > 0) {
-    cache = { key: pathname, tracks: enriched };
+/** Playlists out of the rootlist tree, folders opened up, in the order the sidebar shows them. */
+function flattenRootlist(items, out = [], depth = 0) {
+  if (!Array.isArray(items) || depth > 8) return out;
+  for (const item of items) {
+    if (Array.isArray(item?.items)) {
+      flattenRootlist(item.items, out, depth + 1);
+    } else if (typeof item?.uri === 'string' && item.uri.startsWith('spotify:playlist:')) {
+      out.push({ uri: item.uri, name: String(item.name || 'Untitled playlist') });
+    }
+  }
+  return out;
+}
+
+/**
+ * The places other than the page that tracks can be loaded from: Liked Songs and the user's
+ * playlists. Never throws. `liked` and `playlists` say whether this client can list each at all,
+ * so the caller can tell "you have no playlists" from "this client cannot say".
+ */
+export async function listTrackSources({ signal }: any = {}) {
+  const platform = (globalThis as any).Spicetify?.Platform;
+  const liked = typeof (platform?.LibraryAPI ?? platform?.CollectionAPI)?.getTracks === 'function';
+  const canLoadPlaylists =
+    typeof platform?.PlaylistAPI?.getContents === 'function' ||
+    typeof platform?.PlaylistAPI?.getPlaylist === 'function';
+
+  const sources = [];
+  if (liked) sources.push({ uri: LIKED_SONGS_URI, name: 'Liked Songs' });
+
+  let playlists = false;
+  if (canLoadPlaylists && typeof platform?.RootlistAPI?.getContents === 'function') {
+    try {
+      const root = await platform.RootlistAPI.getContents();
+      if (!signal?.aborted) {
+        const seen = new Set();
+        for (const playlist of flattenRootlist(root?.items ?? root)) {
+          if (seen.has(playlist.uri)) continue;
+          seen.add(playlist.uri);
+          sources.push(playlist);
+        }
+        playlists = true;
+      }
+    } catch (error) {
+      console.warn('Diaton: could not list playlists', error);
+    }
+  }
+  return { sources, liked, playlists };
+}
+
+/**
+ * Every track of one source, by URI: Liked Songs (`LIKED_SONGS_URI`) or a playlist, each track
+ * carrying its key/tempo record as `info` like `loadContextTracks`. At most `cap` tracks are
+ * loaded, the most recently added ones; the array's `total` is how many the source holds and
+ * `capped` is true when that is more than came back.
+ *
+ * Throws when the client has no API for the source (say so and stay on the current list), and an
+ * AbortError when `signal` aborts, between any two requests. A settled result is cached per source,
+ * so going back to it is instant.
+ */
+export async function loadSourceTracks(
+  uri,
+  { onProgress, signal, cap = SOURCE_TRACK_CAP }: any = {},
+) {
+  throwIfAborted(signal);
+  const cached = sourceCache.get(uri);
+  if (cached) return cached;
+
+  let tracks = null;
+  if (uri === LIKED_SONGS_URI) {
+    tracks = await likedTracks({ signal, max: cap });
+  } else if (typeof uri === 'string' && uri.startsWith('spotify:playlist:')) {
+    // A playlist is listed oldest first unless the user re-sorted it, so the newest are its end.
+    tracks = await playlistTracks(uri, { signal, max: cap, fromEnd: true });
+  }
+  if (!tracks) throw new Error('This Spotify client cannot list that source');
+  throwIfAborted(signal);
+
+  const { enriched, settled } = await withTrackInfo(tracks, { onProgress, signal });
+  Object.defineProperty(enriched, 'total', { value: tracks.total });
+  Object.defineProperty(enriched, 'capped', { value: tracks.capped });
+
+  if (settled) {
+    sourceCache.set(uri, enriched);
+    // Oldest out first: a Map keeps insertion order.
+    while (sourceCache.size > MAX_CACHED_SOURCES) {
+      sourceCache.delete(sourceCache.keys().next().value);
+    }
   }
   return enriched;
 }
@@ -266,6 +408,7 @@ export async function loadContextTracks({ onProgress, signal }: any = {}) {
 /** Called when the page changes, cache is cleared, or the user asks for fresh data. */
 export function clearContextCache() {
   cache = null;
+  sourceCache.clear();
 }
 
 onCacheCleared(clearContextCache);

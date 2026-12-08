@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased
+
+### How far to trust a key
+
+- Diaton keeps both of Spotify's analyses of a track instead of discarding one. The key popover
+  says whether they agree, or what the other one says: the relative key (same notes), a fifth away
+  (a common mix-up), or a different key altogether.
+- A key the two analyses really disagree about gets a small `?` on its badge, in the track list and
+  the player bar. **Behaviour → Mark uncertain keys** turns it off.
+- Tempo is kept to one decimal. The popover shows it (`127.6 BPM · 63.8 half-time`), pitch and the
+  ±6% window are worked out from it, and CSV exports carry it. Rows still show a whole number, and
+  file tags still get one.
+- Cached tracks re-resolve once after this update, to pick up the second reading and the decimal.
+
+### A set planner you can edit
+
+- Drag a row, or press Alt+↑ / Alt+↓ on it, to move a track. Transitions and the clash count are
+  re-scored as you go.
+- **Start here** and **End here** pin the ends of the set, and **Lock in place** holds a track
+  where it is. Pinned and locked tracks keep their position through every re-order.
+- Once you have moved something, your order is left alone until you press **Re-order**. Queue, Save,
+  Export and Copy all use the order on screen.
+
+### Build a set from more than this page
+
+- **Suggest from** lets the set builder draw on Liked Songs or any of your playlists. Nothing loads
+  until you press **Load**; there is a progress count and a **Cancel**, and sources longer than
+  2,000 tracks are read up to that many.
+- **Show more** reveals further suggestions, twelve at a time.
+
+### Better ordering
+
+- The planner tries several starting tracks and keeps the best order, where it used to build from
+  one and could get stuck. It is also faster: 1,000 tracks order in about a quarter of a second.
+- The same artist back to back counts slightly against a pairing, in the planner and the builder.
+- A time-signature mismatch no longer overrides a good key and tempo match. Spotify's time
+  signatures are unreliable, so on its own a mismatch now reads "check the meter" at the workable
+  level, and makes a clash only when the key or tempo is also a poor fit.
+
+### Knowing when something is wrong
+
+- **Settings → Status** says whether key data is working and, when it is not, why: Spotify is
+  limiting requests, its data could not be reached, or Diaton could not recognise the tracks on the
+  page. **Copy diagnostics** copies a short summary for a bug report, with no track names or tokens.
+- If Diaton cannot recognise any track on a page of ten or more, it says so once, since that means
+  Spotify has changed its layout and the column would otherwise just be blank.
+
+### A helper that keeps up
+
+- Diaton checks the download helper's version. When the helper is older than Diaton needs, the
+  Downloads checklist says so and gives the two commands to update and restart it, and the first
+  download of a session mentions it. Downloads are not blocked.
+- The install and update commands fetch the helper for the same release as the extension, not
+  whatever is newest in the repository.
+- New `diaton-helper restart` restarts the helper after an update, and `diaton-helper status` says
+  when the running helper is older than the installed one.
+
 ## v1.0.3
 
 ### Keyboard and screen readers

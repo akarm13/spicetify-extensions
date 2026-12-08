@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { formatBpm, formatKeyLabel, formatMetaStats } from '../src/music/format.ts';
+import {
+  describeKeyConfidence,
+  formatBpm,
+  formatKeyLabel,
+  formatMetaStats,
+  formatTempoValue,
+} from '../src/music/format.ts';
 
 // `config.ts` reads Spicetify.LocalStorage, so stub just enough of it before importing.
 globalThis.Spicetify = {
@@ -155,4 +161,137 @@ test('formatMetaStats guards every field against undefined, null, and NaN', () =
   );
 
   assert.deepEqual(formatMetaStats(null, allOn), []);
+});
+
+test('rows keep a whole BPM for a decimal tempo; the precise value has one decimal or none', () => {
+  // The column is sized for "176 BPM", so a stored 127.6 is still printed as a whole number there.
+  assert.equal(formatBpm(127.6), '128 BPM');
+  assert.equal(formatBpm(127.4), '127 BPM');
+  assert.equal(formatBpm(175.5), '176 BPM');
+  assert.equal(formatBpm(127.6, { showHalfDouble: true }), '128 (64) BPM');
+  assert.equal(formatBpm(0.4), '', 'rounds to nothing, so nothing is printed');
+
+  assert.equal(formatTempoValue(127.6), '127.6');
+  assert.equal(formatTempoValue(128), '128');
+  assert.equal(formatTempoValue(128.0), '128', 'never "128.0"');
+  assert.equal(formatTempoValue(63.75), '63.8');
+  for (const bad of [null, undefined, NaN, Infinity, -Infinity, 0, -120, 0.4, '128']) {
+    assert.equal(formatTempoValue(bad), '', `formatTempoValue(${String(bad)})`);
+  }
+});
+
+test('the popover note says what the other analysis reads, for every class of disagreement', () => {
+  // The track reads A major (11B) at 128; `alt` is what the other analysis said.
+  const reading = (alt = {}) => ({
+    key: 9,
+    mode: 1,
+    tempo: 128,
+    keySource: 'attributes',
+    tempoSource: 'attributes',
+    ...alt,
+  });
+  const note = (alt, options?) => describeKeyConfidence(reading(alt), options);
+
+  const same = note({ altKey: 9, altMode: 1, altTempo: 128 });
+  assert.equal(same.keyClass, 'same');
+  assert.equal(same.text, "Spotify's two analyses agree on this key · still an estimate");
+  assert.equal(same.tempoText, '');
+
+  const relative = note({ altKey: 6, altMode: 0 });
+  assert.equal(relative.keyClass, 'relative');
+  assert.equal(
+    relative.text,
+    "Spotify's other analysis says F♯m (11A): the relative minor, same notes",
+  );
+  // From the minor side the other reading is the relative major.
+  assert.equal(
+    describeKeyConfidence({ key: 6, mode: 0, altKey: 9, altMode: 1 }).text,
+    "Spotify's other analysis says A (11B): the relative major, same notes",
+  );
+
+  const fifth = note({ altKey: 4, altMode: 1 });
+  assert.equal(fifth.keyClass, 'fifth');
+  assert.equal(
+    fifth.text,
+    "Spotify's other analysis says E (12B), a fifth away: a common mix-up, trust your ears",
+  );
+
+  const other = note({ altKey: 1, altMode: 1 });
+  assert.equal(other.keyClass, 'other');
+  assert.equal(other.text, "Spotify's other analysis says D♭ (3B): treat this key as uncertain");
+
+  // The other key follows the Key and Camelot settings, like the rows; with both off it is still
+  // named, by its code.
+  const alt = { altKey: 1, altMode: 1 };
+  assert.match(note(alt, { showKey: false, showCamelot: true }).text, /says 3B: treat/);
+  assert.match(note(alt, { showKey: true, showCamelot: false }).text, /says D♭: treat/);
+  assert.match(note(alt, { showKey: false, showCamelot: false }).text, /says 3B: treat/);
+
+  // One reading: say which analysis it is, when the record knows.
+  assert.equal(note({}).keyClass, 'single');
+  assert.equal(
+    note({}).text,
+    "Only Spotify's mixing data has a key for this track · still an estimate",
+  );
+  assert.equal(
+    note({ keySource: 'features' }).text,
+    "Only Spotify's older analysis has a key for this track · still an estimate",
+  );
+  assert.equal(
+    note({ keySource: undefined }).text,
+    "Only one of Spotify's analyses has a key for this track · still an estimate",
+  );
+  // An invalid second reading is no second reading.
+  assert.equal(note({ altKey: -1, altMode: -1 }).keyClass, 'single');
+
+  // No record at all still produces a sentence, never "undefined".
+  for (const empty of [null, undefined, {}]) {
+    const result = describeKeyConfidence(empty);
+    assert.equal(result.keyClass, 'single');
+    assert.equal(result.tempoClass, 'single');
+    assert.doesNotMatch(result.text, /undefined|NaN|XX/);
+    assert.equal(result.tempoText, '');
+  }
+});
+
+test('the popover note adds a tempo line only when the other analysis reads it differently', () => {
+  const tempoNote = (tempo, altTempo) =>
+    describeKeyConfidence({ key: 9, mode: 1, altKey: 9, altMode: 1, tempo, altTempo });
+
+  assert.equal(tempoNote(128, 127.6).tempoClass, 'same');
+  assert.equal(tempoNote(128, 127.6).tempoText, '');
+  assert.equal(tempoNote(128, undefined).tempoClass, 'single');
+  assert.equal(tempoNote(128, undefined).tempoText, '');
+
+  assert.equal(tempoNote(128, 124.2).tempoText, 'The other analysis reads the tempo as 124.2 BPM');
+  assert.equal(
+    tempoNote(128, 64).tempoText,
+    'The other analysis reads the tempo as 64 BPM, half-time',
+  );
+  assert.equal(
+    tempoNote(87.4, 174.8).tempoText,
+    'The other analysis reads the tempo as 174.8 BPM, double-time',
+  );
+});
+
+test('exports write the stored tempo: one decimal in CSV when it has one, two in Rekordbox, whole in M3U8', async () => {
+  const { exportCSV, exportM3U8, exportRekordboxXML } = await import('../src/setbuilder/export.ts');
+  const tracks = [
+    { uri: 'spotify:track:e1', title: 'One', artist: 'A', key: 9, mode: 0, tempo: 127.6 },
+    { uri: 'spotify:track:e2', title: 'Two', artist: 'B', key: 9, mode: 0, tempo: 128 },
+    { uri: 'spotify:track:e3', title: 'Three', artist: 'C', key: 9, mode: 0, tempo: null },
+  ];
+
+  const csv = exportCSV(tracks).split('\n');
+  assert.equal(csv[1], '1,One,A,Am,8A,127.6,,spotify:track:e1');
+  assert.equal(csv[2], '2,Two,B,Am,8A,128,,spotify:track:e2', 'a whole tempo is never "128.0"');
+  assert.equal(csv[3], '3,Three,C,Am,8A,,,spotify:track:e3', 'and a missing one is empty, not 0');
+
+  const xml = exportRekordboxXML(tracks);
+  assert.ok(xml.includes('Name="One" Artist="A" AverageBpm="127.60"'));
+  assert.ok(xml.includes('Name="Two" Artist="B" AverageBpm="128.00"'));
+
+  const m3u = exportM3U8(tracks);
+  assert.ok(m3u.includes('# 8A · 128 BPM'));
+  assert.equal(m3u.includes('127.6'), false, 'the comment line stays a whole number');
 });

@@ -475,6 +475,30 @@ export function featureCss() {
     line-height: 1.4;
   }
 
+  /* --- key confidence --------------------------------------------------------- */
+
+  /* The "?" on a badge whose two analyses disagree. It is text in the badge's own ink, so it works
+     in every badge style and theme; regular weight keeps it a footnote to the key, not part of it. */
+  .crate-chip__mark {
+    font-weight: var(--crate-fw-regular);
+  }
+  /* The dot badge spaces its dot from its label with a gap, which would push the mark away too. */
+  .crate-chip--dot .crate-chip__mark {
+    margin-inline-start: calc(-1 * var(--crate-s1));
+  }
+  /* The popover's note can run to two sentences: what the other analysis says about the key, then
+     about the tempo. One under the other, beside the icon. */
+  .crate-popover__note-lines {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  /* A real disagreement is the one note worth reading, so it takes the text colour. The words say
+     what is wrong; the colour only stops it being skimmed past. */
+  .crate-popover__note--uncertain {
+    color: var(--crate-text);
+  }
+
   /* --- shared entrance -------------------------------------------------------- */
 
   @keyframes crateFadeIn {
@@ -661,6 +685,60 @@ export function featureCss() {
     font-size: var(--crate-fs-body);
     text-decoration: none;
   }
+  /* --- settings: status ------------------------------------------------------ */
+
+  /* Each line is a sentence that stands on its own; the mark and its colour only repeat it. */
+  .crate-health {
+    margin-top: var(--crate-s2);
+    padding: var(--crate-s3);
+    border: 1px solid var(--crate-border);
+    border-radius: var(--crate-r-md);
+    background: var(--crate-surface-sunken);
+    font-family: var(--crate-font);
+  }
+  .crate-health__line {
+    display: flex;
+    align-items: baseline;
+    gap: var(--crate-s2);
+    padding: var(--crate-s1) 0;
+    font-size: var(--crate-fs-body);
+    line-height: 1.4;
+    color: var(--crate-text);
+  }
+  .crate-health__mark {
+    width: 1em;
+    flex: 0 0 auto;
+    text-align: center;
+    font-weight: var(--crate-fw-bold);
+    color: var(--crate-muted);
+  }
+  .crate-health__line--ok .crate-health__mark {
+    color: var(--crate-status-ok);
+  }
+  .crate-health__line--warn .crate-health__mark {
+    color: var(--crate-status-warn);
+  }
+  .crate-health__line--err .crate-health__mark {
+    color: var(--crate-status-err);
+  }
+  .crate-health__actions {
+    display: flex;
+    gap: var(--crate-s2);
+    margin-top: var(--crate-s2);
+  }
+  .crate-health .crate-btn {
+    min-height: var(--crate-btn-h-sm);
+    padding: 0 var(--crate-s2);
+    font-size: var(--crate-fs-body);
+  }
+  .crate-health__text {
+    display: block;
+    margin: var(--crate-s2) 0 0;
+  }
+  .crate-health__text[hidden] {
+    display: none;
+  }
+
   .crate-advanced {
     margin-top: var(--crate-s3);
     font-family: var(--crate-font);
@@ -1089,6 +1167,90 @@ export function featureCss() {
     text-align: center;
     color: var(--crate-muted);
     font-size: var(--crate-fs-label);
+    line-height: 1.5;
+  }
+
+  /* Set planner: editable rows. A row's tools take the place of its BPM while it is hovered or
+     holds focus, so the title keeps its width the rest of the time; what holds a row in place
+     (start, end, lock) stays visible as a flag. A drag marks its row and the edge it will land on. */
+  .crate-plan__row {
+    user-select: none;
+  }
+  .crate-plan__row--dragging {
+    background: var(--crate-press);
+    cursor: grabbing;
+  }
+  .crate-plan__row--drop-before {
+    box-shadow: 0 -2px 0 var(--crate-accent);
+  }
+  .crate-plan__row--drop-after {
+    box-shadow: 0 2px 0 var(--crate-accent);
+  }
+  .crate-plan__flag {
+    display: inline-flex;
+    flex: 0 0 auto;
+    color: var(--crate-muted);
+    font-size: var(--crate-fs-micro);
+    font-weight: var(--crate-fw-bold);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .crate-plan__flag:empty,
+  .crate-plan__tools,
+  .crate-plan__row:hover > .crate-picker__meta,
+  .crate-plan__row:focus-within > .crate-picker__meta {
+    display: none;
+  }
+  .crate-plan__row:hover > .crate-plan__tools,
+  .crate-plan__row:focus-within > .crate-plan__tools {
+    display: inline-flex;
+  }
+  .crate-plan__tool[aria-pressed="true"] {
+    color: var(--crate-accent);
+  }
+  .crate-plan__notice,
+  .crate-source__line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--crate-s3);
+    color: var(--crate-muted);
+    font-size: var(--crate-fs-body);
+    line-height: 1.5;
+  }
+  .crate-plan__notice {
+    padding: var(--crate-s2) var(--crate-s3);
+    border-radius: var(--crate-r-md);
+    background: var(--crate-surface-field);
+  }
+  .crate-plan__notice > .crate-btn,
+  .crate-source__line > .crate-btn {
+    flex: 0 0 auto;
+  }
+  /* Set builder: where suggestions come from. */
+  .crate-source__select {
+    width: 100%;
+    min-height: var(--crate-btn-h);
+    padding: 0 var(--crate-s3);
+    border: 0;
+    border-radius: var(--crate-r-md);
+    background: var(--crate-surface-field);
+    color: var(--crate-text);
+    font-family: var(--crate-font);
+    font-size: var(--crate-fs-body);
+    cursor: pointer;
+  }
+  .crate-source__select:focus-visible {
+    outline: 2px solid var(--crate-text);
+    outline-offset: 2px;
+  }
+  .crate-source__line > .crate-picker__meta {
+    white-space: normal;
+  }
+  .crate-source__note {
+    margin: 0;
+    color: var(--crate-muted);
+    font-size: var(--crate-fs-body);
     line-height: 1.5;
   }
 

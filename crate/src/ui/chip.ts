@@ -1,7 +1,7 @@
 import { chipStyle } from './tokens.ts';
 import { CONFIG } from '../config.ts';
 import { el } from '../utils/dom.ts';
-import { keyFromCamelot, keyName, normalizeCamelot } from '../music/theory.ts';
+import { classifyKeyReadings, keyFromCamelot, keyName, normalizeCamelot } from '../music/theory.ts';
 
 /**
  * The key badge: a solid block of the Camelot wheel colour with the code knocked out of it.
@@ -23,6 +23,15 @@ export function createChip(code, label: any = code, options: any = {}) {
 
   const chip = el('span', classes, label);
 
+  // The two analyses disagree about this key. Said in text, not colour, so it reads the same in
+  // every badge style and theme, and adds nothing to the badge's width but the mark itself. The
+  // caller's aria-label says it in words, so the glyph is hidden from a screen reader.
+  if (options.uncertain) {
+    const mark = el('span', 'crate-chip__mark', '?');
+    mark.setAttribute('aria-hidden', 'true');
+    chip.appendChild(mark);
+  }
+
   if (style) {
     chip.style.setProperty('--crate-chip-hue', style.fill);
     chip.style.setProperty('--crate-chip-ink', style.ink);
@@ -36,7 +45,9 @@ export function createChip(code, label: any = code, options: any = {}) {
     chip.dataset.camelot = camelot;
   }
   if (Number.isFinite(options.tempo) && options.tempo > 0) {
-    chip.dataset.crateTempo = String(Math.round(options.tempo));
+    // The stored tempo, to its one decimal: the filter and the popover compute with this, and each
+    // rounds only what it prints.
+    chip.dataset.crateTempo = String(Math.round(options.tempo * 10) / 10);
   }
   if (options.source) {
     chip.dataset.crateSource = String(options.source);
@@ -60,6 +71,19 @@ export function createChip(code, label: any = code, options: any = {}) {
 
   return chip;
 }
+
+/**
+ * Whether a track's badge carries the "?" mark: only when Spotify's two analyses really disagree
+ * about the key (not a relative key, not a fifth apart), and only while the setting is on. The
+ * popover says what the disagreement is whatever the setting.
+ */
+export function keyIsUncertain(info) {
+  if (!CONFIG.keyConfidence || !info) return false;
+  return classifyKeyReadings(info.key, info.mode, info.altKey, info.altMode) === 'other';
+}
+
+/** What a badge's accessible label adds when the mark is shown. */
+export const UNCERTAIN_KEY_LABEL = 'key uncertain';
 
 /**
  * A key as the compact surfaces print it (set builder and planner rows, the popover's neighbours,

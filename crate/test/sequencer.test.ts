@@ -2,12 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  artistPenalty,
+  fixedSlots,
   orderSet,
+  pairScore,
+  primaryArtist,
   scoreOrder,
   scoreSeams,
   sequenceTracks,
   toCandidate,
 } from '../src/setbuilder/sequencer.ts';
+import { suggestScore } from '../src/music/mixing.ts';
 import {
   countLinked,
   exportCSV,
@@ -251,7 +256,8 @@ test('exportM3U8, exportCSV, and exportRekordboxXML produce valid, properly esca
     csvLines[1],
     '1,"Intro, ""Live"" & Extended",DJ <Alpha>,Am,8A,124,65,spotify:track:t1',
   );
-  assert.equal(csvLines[2], "2,Peak's Edge,Beta,C♯m,12A,129,,spotify:track:t2");
+  // The tempo is written to the one decimal it is stored with; a whole one stays whole (line 1).
+  assert.equal(csvLines[2], "2,Peak's Edge,Beta,C♯m,12A,128.5,,spotify:track:t2");
 
   // Rekordbox XML
   const xml = exportRekordboxXML(sample, { playlistName: 'Club & "Peak" <Set>' });
@@ -409,4 +415,293 @@ test('ordering has no size cliff: 120 tracks cost about what 121 do, and the res
     // Still a real improvement on the list as given, not just a fast shuffle.
     assert.ok(scoreOrder(at120.order, { arc }) > scoreOrder(make(120), { arc }));
   }
+});
+
+// --- constraints, multi-start and artist separation ---------------------------
+
+/** A reproducible mixed bag of tracks; `artists` bounds how many different artists it has. */
+function randomSet(n, seedInit, { artists = Infinity } = {}) {
+  let seed = seedInit;
+  const next = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  return Array.from({ length: n }, (_, i) => {
+    const code = `${1 + Math.floor(next() * 12)}${next() < 0.5 ? 'A' : 'B'}`;
+    // One decimal place, as tempo is stored: nothing here may assume a whole number.
+    const tempo = 90 + Math.floor(next() * 600) / 10;
+    const item = track(code, tempo, `r${i}`, Math.floor(next() * 100));
+    if (Number.isFinite(artists)) item.artist = `Artist ${Math.floor(next() * artists)}`;
+    return item;
+  });
+}
+const uris = (order) => order.map((item) => item.uri);
+const ARCS = ['smooth', 'warmup-peak', 'peak-cooldown'];
+const FIXTURES = [
+  CLUSTER,
+  randomSet(8, 3),
+  randomSet(30, 11),
+  randomSet(60, 5, { artists: 9 }),
+  randomSet(120, 7),
+  randomSet(200, 21),
+];
+
+test('with no constraints the order is exactly the unconstrained one', () => {
+  for (const tracks of FIXTURES) {
+    for (const arc of ARCS) {
+      const plain = uris(orderSet(tracks, { arc }));
+      for (const constraints of [
+        undefined,
+        null,
+        {},
+        { startUri: null, endUri: null, fixed: [] },
+        // Pins and locks that name nothing in the list constrain nothing.
+        {
+          startUri: 'spotify:track:nope',
+          endUri: 'spotify:track:gone',
+          fixed: [{ uri: 'x', index: 2 }],
+        },
+      ]) {
+        assert.deepEqual(uris(orderSet(tracks, { arc, constraints })), plain);
+      }
+    }
+  }
+  // The start given the old way and as a constraint are the same thing.
+  assert.deepEqual(
+    uris(orderSet(CLUSTER, { startUri: 'spotify:track:a3' })),
+    uris(orderSet(CLUSTER, { constraints: { startUri: 'spotify:track:a3' } })),
+  );
+});
+
+test('a pinned start and a pinned end are honoured under every arc', () => {
+  for (const tracks of FIXTURES) {
+    const startUri = tracks[Math.floor(tracks.length / 3)].uri;
+    const endUri = tracks[tracks.length - 2].uri;
+    for (const arc of ARCS) {
+      const both = orderSet(tracks, { arc, constraints: { startUri, endUri } });
+      assert.equal(both[0].uri, startUri, `${arc}: start`);
+      assert.equal(both.at(-1).uri, endUri, `${arc}: end`);
+      assert.deepEqual(uris(both).sort(), uris(tracks).sort(), 'nothing lost or doubled');
+
+      const endOnly = orderSet(tracks, { arc, constraints: { endUri } });
+      assert.equal(endOnly.at(-1).uri, endUri);
+      assert.deepEqual(uris(endOnly).sort(), uris(tracks).sort());
+    }
+  }
+
+  // The outlier that ordering buries at the end can be made to open the set, or to sit second.
+  assert.equal(
+    orderSet(CLUSTER, { constraints: { startUri: 'spotify:track:outlier' } })[0].id,
+    'outlier',
+  );
+  // One track cannot be both: the start wins and the end is left free.
+  const same = orderSet(CLUSTER, {
+    constraints: { startUri: 'spotify:track:a2', endUri: 'spotify:track:a2' },
+  });
+  assert.equal(same[0].id, 'a2');
+  assert.equal(same.length, CLUSTER.length);
+});
+
+test('locked tracks keep their positions and the rest is ordered around them', () => {
+  for (const tracks of FIXTURES.filter((set) => set.length >= 8)) {
+    const n = tracks.length;
+    const fixed = [
+      { uri: tracks[0].uri, index: 2 },
+      { uri: tracks[1].uri, index: Math.floor(n / 2) },
+      { uri: tracks[2].uri, index: n - 3 },
+    ];
+    for (const arc of ARCS) {
+      const order = orderSet(tracks, { arc, constraints: { fixed } });
+      for (const { uri, index } of fixed) assert.equal(order[index].uri, uri, `${arc} @${index}`);
+      assert.deepEqual(uris(order).sort(), uris(tracks).sort());
+
+      // Locks together with both pins.
+      const startUri = tracks[5].uri;
+      const endUri = tracks[6].uri;
+      const pinned = orderSet(tracks, { arc, constraints: { startUri, endUri, fixed } });
+      assert.equal(pinned[0].uri, startUri);
+      assert.equal(pinned.at(-1).uri, endUri);
+      for (const { uri, index } of fixed) assert.equal(pinned[index].uri, uri);
+
+      // Deterministic, and the free tracks really are ordered: better than leaving them as given.
+      assert.deepEqual(uris(orderSet(tracks, { arc, constraints: { fixed } })), uris(order));
+      const slots = fixedSlots(tracks, { fixed });
+      const rest = tracks.filter((item) => !slots.includes(item));
+      const asGiven = slots.map((held) => held ?? rest.shift());
+      assert.ok(scoreOrder(order, { arc }) >= scoreOrder(asGiven, { arc }) - 1e-9);
+    }
+  }
+
+  // A track locked in the middle of a cluster it clashes with stays there all the same.
+  const awkward = orderSet(CLUSTER, {
+    constraints: { fixed: [{ uri: 'spotify:track:outlier', index: 2 }] },
+  });
+  assert.equal(awkward[2].id, 'outlier');
+
+  // Everything locked: the order is the locks, whatever it scores.
+  const frozen = CLUSTER.map((item, index) => ({
+    uri: item.uri,
+    index: CLUSTER.length - 1 - index,
+  }));
+  assert.deepEqual(
+    uris(orderSet(CLUSTER, { constraints: { fixed: frozen } })),
+    uris(CLUSTER).reverse(),
+  );
+});
+
+test('fixedSlots resolves pins, clashing locks and positions past the end', () => {
+  const [a, b, c, d, e] = CLUSTER;
+  const at = (constraints) => fixedSlots(CLUSTER, constraints).map((item) => item?.id ?? null);
+
+  assert.deepEqual(at({}), [null, null, null, null, null]);
+  assert.deepEqual(at({ startUri: c.uri, endUri: a.uri }), ['a3', null, null, null, 'a1']);
+  // Two locks on one position: the second takes the nearest free one, earlier first.
+  assert.deepEqual(
+    at({
+      fixed: [
+        { uri: a.uri, index: 2 },
+        { uri: b.uri, index: 2 },
+      ],
+    }),
+    [null, 'a2', 'a1', null, null],
+  );
+  // A lock past the end (the list shrank) comes to the last free position; a pin outranks a lock.
+  assert.deepEqual(
+    at({
+      endUri: e.uri,
+      fixed: [
+        { uri: d.uri, index: 40 },
+        { uri: e.uri, index: 0 },
+      ],
+    }),
+    [null, null, null, 'a4', 'outlier'],
+  );
+  // The order locks are listed in does not matter.
+  const locks = [
+    { uri: a.uri, index: 4 },
+    { uri: b.uri, index: 0 },
+    { uri: c.uri, index: 4 },
+  ];
+  assert.deepEqual(at({ fixed: locks }), at({ fixed: locks.slice().reverse() }));
+  assert.deepEqual(fixedSlots(null), []);
+});
+
+test('multi-start never scores worse than a single start, and stays deterministic', () => {
+  let improved = 0;
+  for (const tracks of FIXTURES) {
+    for (const arc of ARCS) {
+      const single = orderSet(tracks, { arc, starts: 1 });
+      const multi = orderSet(tracks, { arc });
+      const gain = scoreOrder(multi, { arc }) - scoreOrder(single, { arc });
+      assert.ok(gain >= -1e-9, `${tracks.length} tracks, ${arc}: multi-start lost ${-gain}`);
+      if (gain > 1e-9) improved += 1;
+
+      assert.deepEqual(uris(orderSet(tracks, { arc })), uris(multi), 'same input, same order');
+      assert.deepEqual(uris(multi).sort(), uris(tracks).sort());
+      // More starts can only help further.
+      assert.ok(
+        scoreOrder(orderSet(tracks, { arc, starts: 3 }), { arc }) >=
+          scoreOrder(single, { arc }) - 1e-9,
+      );
+    }
+  }
+  assert.ok(improved > 0, 'on these fixtures extra starts find at least one better order');
+
+  // A pinned start leaves nothing to choose, so the number of starts changes nothing.
+  const startUri = FIXTURES[3][4].uri;
+  assert.deepEqual(
+    uris(orderSet(FIXTURES[3], { constraints: { startUri } })),
+    uris(orderSet(FIXTURES[3], { constraints: { startUri }, starts: 1 })),
+  );
+});
+
+test('ordering stays within budget with several starts: 500 tracks, every pair scored at most once', () => {
+  // Counted, not timed, like the size-cliff test: a pair score reads each track's key at most
+  // once per run now, however many starts are tried.
+  let reads = 0;
+  const tracks = randomSet(500, 13).map((item) => {
+    const code = item.camelot;
+    Object.defineProperty(item, 'camelot', {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return code;
+      },
+    });
+    return item;
+  });
+  for (const arc of ARCS) {
+    reads = 0;
+    const started = performance.now();
+    const order = orderSet(tracks, { arc });
+    const elapsed = performance.now() - started;
+    assert.equal(new Set(uris(order)).size, 500);
+    assert.ok(reads <= 500, `${arc}: ${reads} key reads for 500 tracks`);
+    // Generous: about a tenth of this on a quiet machine.
+    assert.ok(elapsed < 1500, `${arc}: 500 tracks took ${elapsed.toFixed(0)} ms`);
+  }
+});
+
+test('the same primary artist back to back is penalised, not banned', () => {
+  assert.equal(primaryArtist({ artist: 'Bicep, Hammer' }), 'bicep');
+  assert.equal(primaryArtist({ artist: '  BICEP ' }), 'bicep');
+  assert.equal(primaryArtist({ artist: '' }), '');
+  assert.equal(primaryArtist({}), '');
+  assert.equal(primaryArtist(null), '');
+
+  const one = { camelot: '8A', tempo: 124, energy: 50, artist: 'Bicep' };
+  const guest = { camelot: '8A', tempo: 124, energy: 50, artist: 'Bicep, Hammer' };
+  const featured = { camelot: '8A', tempo: 124, energy: 50, artist: 'Hammer, Bicep' };
+  const other = { camelot: '8A', tempo: 124, energy: 50, artist: 'Overmono' };
+  assert.ok(artistPenalty(one, guest) > 0, 'the first name is what is compared');
+  assert.equal(artistPenalty(one, featured), 0);
+  assert.equal(artistPenalty(one, other), 0);
+  // Tracks with no artist at all are not "the same artist".
+  assert.equal(artistPenalty({ artist: '' }, { artist: '' }), 0);
+  assert.equal(pairScore(one, other), suggestScore(one, other));
+  assert.equal(pairScore(one, guest), suggestScore(one, guest) - artistPenalty(one, guest));
+  // Small enough that a key clash is still worse than a repeat.
+  assert.ok(pairScore(one, guest) > pairScore(one, { ...other, camelot: '2A' }));
+
+  // Two artists, four identical tracks each: on the mix alone any order ties, so the penalty
+  // decides, and the set alternates.
+  const pair = (name, artist) => ({ ...track('8A', 124, name), artist });
+  const twoArtists = [
+    pair('a1', 'A'),
+    pair('a2', 'A'),
+    pair('a3', 'A'),
+    pair('a4', 'A'),
+    pair('b1', 'B'),
+    pair('b2', 'B'),
+    pair('b3', 'B'),
+    pair('b4', 'B'),
+  ];
+  for (const arc of ARCS) {
+    const order = orderSet(twoArtists, { arc });
+    for (let i = 1; i < order.length; i += 1) {
+      assert.notEqual(order[i].artist, order[i - 1].artist, `${arc}: repeat at ${i}`);
+    }
+    assert.ok(scoreOrder(order, { arc }) > scoreOrder(twoArtists, { arc }));
+  }
+
+  // A set by one artist still orders, by key and tempo as before: every seam carries the same
+  // penalty, so it changes nothing about which order is best.
+  const soloSet = CLUSTER.map((item) => ({ ...item, artist: 'Only One' }));
+  const solo = orderSet(soloSet, { startUri: 'spotify:track:a1' });
+  assert.deepEqual(uris(solo), uris(orderSet(CLUSTER, { startUri: 'spotify:track:a1' })));
+  assert.equal(solo.at(-1).id, 'outlier');
+
+  // Better a slightly weaker key move to another artist than the same artist again.
+  const chain = orderSet(
+    [
+      { ...track('8A', 124, 'x1'), artist: 'A' },
+      { ...track('8A', 124, 'x2'), artist: 'A' },
+      { ...track('9A', 124, 'y1'), artist: 'B' },
+    ],
+    { startUri: 'spotify:track:x1' },
+  );
+  assert.deepEqual(
+    chain.map((item) => item.id),
+    ['x1', 'y1', 'x2'],
+  );
 });

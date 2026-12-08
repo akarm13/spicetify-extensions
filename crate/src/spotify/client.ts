@@ -7,6 +7,7 @@
  */
 
 import { encodeExtendedMetadataRequest } from './protobuf.ts';
+import { recordSourceError, recordSourceOk } from '../data/health.ts';
 
 const EXTENDED_METADATA_URL =
   'https://spclient.wg.spotify.com/extended-metadata/v0/extended-metadata';
@@ -164,7 +165,10 @@ export async function getExtendedMetadata(
       throw error;
     }
 
+    recordSourceOk('extendedMetadata');
     return new Uint8Array(await response.arrayBuffer());
+  } catch (error) {
+    throw recordSourceError('extendedMetadata', error, extendedMetadataBlockedUntil);
   } finally {
     cleanup();
   }

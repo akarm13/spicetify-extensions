@@ -1232,3 +1232,840 @@ test('setlist.ts: multi-select resolves only selected tracks, 3-arc planner + ou
     { uri: 'spotify:playlist:brand-new-123', tracks: ['spotify:track:s1', 'spotify:track:s2'] },
   ]);
 });
+
+// --- 6. editable planner ----------------------------------------------------
+
+const plan = (id, camelot, tempo, energy = 50) => ({
+  uri: `spotify:track:${id}`,
+  id,
+  title: `Title ${id}`,
+  artist: `Artist ${id}`,
+  camelot,
+  tempo,
+  energy,
+});
+const idsOf = (state) => state.ordered.map((track) => track.id);
+
+test('setlist.ts: a hand-made order survives arc changes until Re-order, and seams are re-scored on every move', () => {
+  // One step up the wheel each, tempos to one decimal: any neighbours mix, the ends do not.
+  const tracks = [
+    plan('p1', '8A', 120, 20),
+    plan('p2', '8A', 121.5, 35),
+    plan('p3', '9A', 123, 50),
+    plan('p4', '10A', 124.5, 65),
+    plan('p5', '11A', 126, 80),
+    plan('p6', '12A', 127.5, 95),
+  ];
+  const planner = createPlannerSession(tracks, { arc: 'warmup-peak' });
+  const computed = planner.getState();
+  assert.deepEqual(idsOf(computed), ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
+  assert.equal(computed.manual, false);
+  assert.equal(computed.analysis.roughIndices.length, 0);
+
+  // Move the last track to second place by hand.
+  const moved = planner.move('spotify:track:p6', 1);
+  assert.deepEqual(idsOf(moved), ['p1', 'p6', 'p2', 'p3', 'p4', 'p5']);
+  assert.equal(moved.manual, true);
+  // 8A → 12A and 12A → 8A both clash now, and the analysis says so straight away.
+  assert.deepEqual(moved.analysis.roughIndices, [1, 2]);
+  assert.equal(moved.analysis.seams[0].to.id, 'p6');
+  assert.equal(moved.analysis.seams.length, 5);
+
+  // Switching arc selects it but does not throw the hand-made order away.
+  for (const arc of ['peak-cooldown', 'smooth', 'warmup-peak']) {
+    const kept = planner.setArc(arc);
+    assert.equal(kept.arc, arc);
+    assert.equal(kept.manual, true);
+    assert.deepEqual(idsOf(kept), ['p1', 'p6', 'p2', 'p3', 'p4', 'p5']);
+  }
+
+  // Up and down by one, and no further than the ends.
+  assert.deepEqual(idsOf(planner.moveBy('spotify:track:p6', -1)), [
+    'p6',
+    'p1',
+    'p2',
+    'p3',
+    'p4',
+    'p5',
+  ]);
+  assert.equal(planner.moveTarget('spotify:track:p6', -1), -1);
+  const atTop = planner.getState();
+  assert.equal(
+    planner.moveBy('spotify:track:p6', -1),
+    atTop,
+    'a move that goes nowhere changes nothing',
+  );
+  assert.deepEqual(idsOf(planner.moveBy('spotify:track:p6', 1)), [
+    'p1',
+    'p6',
+    'p2',
+    'p3',
+    'p4',
+    'p5',
+  ]);
+  assert.equal(planner.move('spotify:track:nope', 0), planner.getState());
+
+  // Re-order is the one thing that sequences again, under the arc that is selected.
+  const reordered = planner.reorder();
+  assert.equal(reordered.manual, false);
+  assert.deepEqual(idsOf(reordered), ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
+  // And from then on the arc reorders live again.
+  assert.deepEqual(idsOf(planner.setArc('peak-cooldown')), ['p6', 'p5', 'p4', 'p3', 'p2', 'p1']);
+});
+
+test('setlist.ts: locked and pinned tracks hold their place through moves, arcs, Re-order and outlier exclusion', () => {
+  const tracks = [
+    plan('p1', '8A', 120, 20),
+    plan('p2', '8A', 121.5, 35),
+    plan('p3', '9A', 123, 50),
+    plan('p4', '10A', 124.5, 65),
+    plan('p5', '11A', 126, 80),
+    plan('p6', '12A', 127.5, 95),
+  ];
+  const planner = createPlannerSession(tracks, { arc: 'warmup-peak' });
+
+  // Put the peak track second by hand and lock it there.
+  planner.move('spotify:track:p6', 1);
+  const locked = planner.toggleLock('spotify:track:p6');
+  assert.ok(locked.lockedUris.has('spotify:track:p6'));
+  assert.deepEqual(idsOf(locked), ['p1', 'p6', 'p2', 'p3', 'p4', 'p5'], 'locking moves nothing');
+
+  // A locked track cannot be moved, and other tracks step over it.
+  assert.equal(planner.moveTarget('spotify:track:p6', 1), -1);
+  assert.equal(planner.move('spotify:track:p6', 4), planner.getState());
+  assert.equal(planner.moveTarget('spotify:track:p1', 1), 2);
+  assert.deepEqual(idsOf(planner.moveBy('spotify:track:p1', 1)), [
+    'p2',
+    'p6',
+    'p1',
+    'p3',
+    'p4',
+    'p5',
+  ]);
+  // Dropped onto the locked position itself, a track lands on the nearest free one.
+  assert.equal(idsOf(planner.move('spotify:track:p5', 1))[1], 'p6');
+
+  // Re-order and every arc sequence the rest and leave the lock where it is.
+  for (const arc of ['warmup-peak', 'peak-cooldown', 'smooth']) {
+    planner.setArc(arc);
+    const state = planner.reorder();
+    assert.equal(state.ordered[1].id, 'p6', `${arc}: lock held`);
+    assert.equal(state.manual, false);
+    assert.deepEqual(idsOf(state).slice().sort(), ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
+  }
+  // With the order computed again, an arc change alone re-sequences, still around the lock.
+  assert.equal(planner.setArc('warmup-peak').ordered[1].id, 'p6');
+
+  // Pin the end and the start from any row: both are honoured, the lock too.
+  const ended = planner.setEnd('spotify:track:p2');
+  assert.equal(ended.endUri, 'spotify:track:p2');
+  assert.equal(ended.ordered.at(-1).id, 'p2');
+  const started = planner.setStart('spotify:track:p4');
+  assert.equal(started.ordered[0].id, 'p4');
+  assert.equal(started.ordered[1].id, 'p6');
+  assert.equal(started.ordered.at(-1).id, 'p2');
+  // Pinned tracks are held like locked ones.
+  assert.equal(planner.moveTarget('spotify:track:p4', 1), -1);
+  assert.equal(
+    planner.toggleLock('spotify:track:p4'),
+    planner.getState(),
+    'a pin is already a hold',
+  );
+  for (const arc of ['peak-cooldown', 'smooth']) {
+    const state = planner.setArc(arc);
+    assert.deepEqual(
+      [state.ordered[0].id, state.ordered[1].id, state.ordered.at(-1).id],
+      ['p4', 'p6', 'p2'],
+    );
+  }
+
+  // In a manual order a new pin only carries that track to its end; the rest stays as it was.
+  const movable = planner.getState().ordered.find((track) => planner.moveTarget(track.uri, 1) >= 0);
+  planner.moveBy(movable.uri, 1);
+  assert.equal(planner.getState().manual, true);
+  const before = idsOf(planner.getState());
+  const repinned = planner.setStart('spotify:track:p5');
+  assert.equal(repinned.manual, true);
+  assert.equal(repinned.ordered[0].id, 'p5');
+  assert.equal(repinned.ordered[1].id, 'p6');
+  assert.equal(repinned.ordered.at(-1).id, 'p2');
+  assert.deepEqual(
+    idsOf(repinned).filter((id) => !['p5', 'p6', 'p2'].includes(id)),
+    before.filter((id) => !['p5', 'p6', 'p2'].includes(id)),
+  );
+  // The same pin again releases it without moving anything; pinning the end track as the start
+  // moves the pin across.
+  assert.equal(planner.setStart('spotify:track:p5').startUri, null);
+  assert.deepEqual(idsOf(planner.getState()), idsOf(repinned));
+  const crossed = planner.setStart('spotify:track:p2');
+  assert.equal(crossed.startUri, 'spotify:track:p2');
+  assert.equal(crossed.endUri, null);
+  assert.equal(crossed.ordered[0].id, 'p2');
+
+  // Opening from a track pins it as the start, as before.
+  assert.equal(
+    createPlannerSession(tracks, { startUri: 'spotify:track:p3' }).getState().startUri,
+    'spotify:track:p3',
+  );
+  assert.equal(
+    createPlannerSession(tracks, { startUri: 'spotify:track:zz' }).getState().startUri,
+    null,
+  );
+
+  // Outliers: a held track is never excluded, and a manual order keeps its shape when one goes.
+  const mixed = [
+    plan('s1', '8A', 120, 25),
+    plan('s2', '8A', 122, 55),
+    plan('s3', '9A', 124, 85),
+    plan('s4', '2A', 148, 90),
+  ];
+  const held = createPlannerSession(mixed);
+  assert.equal(held.getState().excludableCount, 1);
+  held.toggleLock('spotify:track:s4');
+  assert.equal(held.getState().excludableCount, 0);
+  assert.equal(held.toggleExcludeOutliers().ordered.length, 4);
+
+  const byHand = createPlannerSession(mixed);
+  // By hand, the outlier goes to the front and then to the very end.
+  byHand.move('spotify:track:s4', 0);
+  byHand.move('spotify:track:s4', 3);
+  assert.equal(byHand.getState().manual, true);
+  const shape = idsOf(byHand.getState());
+  const without = byHand.toggleExcludeOutliers();
+  assert.equal(without.manual, true);
+  assert.deepEqual(
+    idsOf(without),
+    shape.filter((id) => id !== 's4'),
+  );
+  const back = byHand.toggleExcludeOutliers();
+  assert.deepEqual(
+    idsOf(back),
+    [...shape.filter((id) => id !== 's4'), 's4'],
+    'restored at the end',
+  );
+});
+
+test('setlist.ts: rows move by keyboard and by drag with focus on the moved row, and outputs use the order shown', async (t) => {
+  const queued = [];
+  const played = [];
+  const created = [];
+  const added = [];
+  let clipboard = '';
+  const names = ['m1', 'm2', 'm3', 'm4', 'm5'];
+  const { document } = installGlobals(t, {
+    navigator: {
+      clipboard: {
+        writeText: async (text) => {
+          clipboard = text;
+        },
+      },
+    },
+    Spicetify: {
+      showNotification: () => {},
+      Player: { playUri: (uri) => played.push(uri) },
+      Platform: {
+        History: { location: { pathname: '/playlist/pl-edit' } },
+        PlayerAPI: {
+          addToQueue: async (items) => {
+            queued.push(items.map((item) => item.uri));
+          },
+        },
+        PlaylistAPI: {
+          getContents: async () => ({
+            totalLength: names.length,
+            items: names.map((id) => ({
+              track: {
+                uri: `spotify:track:${id}`,
+                name: `Title ${id}`,
+                artists: [{ name: `Artist ${id}` }],
+              },
+            })),
+          }),
+          add: async (uri, tracks) => {
+            added.push({ uri, tracks });
+          },
+        },
+        RootlistAPI: {
+          createPlaylist: async (name) => {
+            created.push(name);
+            return 'spotify:playlist:new';
+          },
+        },
+      },
+    },
+  });
+  t.after(() => {
+    for (const id of names) delete trackDb[id];
+  });
+  // 8A 8A 9A 10A 11A at one tempo: in order every seam mixes; 11A next to 8A clashes.
+  [9, 9, 4, 11, 6].forEach((key, index) => {
+    trackDb[names[index]] = {
+      v: 3,
+      source: 'audio-features',
+      key,
+      mode: 0,
+      tempo: 124.5,
+      energy: 50,
+    };
+  });
+
+  const byKey = (key) =>
+    document.querySelectorAll('[data-crate-focus]').find((n) => n.dataset.crateFocus === key);
+  const rows = () => document.querySelectorAll('.crate-plan__row');
+  const shown = () => rows().map((row) => row.dataset.crateFocus.replace('row:spotify:track:', ''));
+  const status = () => document.querySelector('.crate-picker__hint').textContent;
+  const roughSeams = () => document.querySelectorAll('.crate-drawer__seam--rough').length;
+  const seamText = () => document.querySelectorAll('.crate-drawer__seam').map((n) => n.textContent);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const layOutRows = () =>
+    rows().forEach((row, index) => {
+      row.getBoundingClientRect = () => ({ top: index * 40, height: 40 });
+    });
+
+  // Opened from m1, so m1 is pinned as the start and says so.
+  await openSetPlanner(['spotify:track:m1']);
+  assert.deepEqual(shown(), ['m1', 'm2', 'm3', 'm4', 'm5']);
+  assert.match(status(), /5 tracks · every transition mixes/);
+  assert.equal(roughSeams(), 0);
+  assert.equal(byKey('start:spotify:track:m1').getAttribute('aria-pressed'), 'true');
+  assert.match(rows()[0].getAttribute('aria-label'), /start of the set/);
+  assert.equal(rows()[0].querySelector('.crate-plan__flag').textContent, 'Start');
+  assert.equal(byKey('reorder'), undefined, 'nothing to re-order until something is moved');
+
+  // Keyboard: Alt+Up on the focused row moves it; the row is reachable and says how.
+  const row = byKey('row:spotify:track:m5');
+  assert.equal(row.tabIndex, 0);
+  assert.equal(row.getAttribute('aria-keyshortcuts'), 'Alt+ArrowUp Alt+ArrowDown');
+  row.focus();
+  const before = seamText();
+  const event = row.dispatchEvent({ type: 'keydown', key: 'ArrowUp', altKey: true });
+  assert.equal(event.defaultPrevented, true);
+  assert.deepEqual(shown(), ['m1', 'm2', 'm3', 'm5', 'm4']);
+  // Focus is on the moved row: a new node, the same track.
+  assert.notEqual(byKey('row:spotify:track:m5'), row);
+  assert.equal(document.activeElement, byKey('row:spotify:track:m5'));
+  // Announced in the live status line, and the seams are scored again.
+  assert.match(status(), /Title m5 moved to 4 of 5/);
+  assert.notDeepEqual(seamText(), before);
+
+  // Twice more: now 11A sits between the two 8A tracks, which is two clashes, counted at once.
+  for (let i = 0; i < 2; i += 1) {
+    byKey('row:spotify:track:m5').dispatchEvent({ type: 'keydown', key: 'ArrowUp', altKey: true });
+  }
+  assert.deepEqual(shown(), ['m1', 'm5', 'm2', 'm3', 'm4']);
+  assert.equal(document.activeElement, byKey('row:spotify:track:m5'));
+  assert.match(status(), /2 clashes · your order · Title m5 moved to 2 of 5/);
+  assert.equal(roughSeams(), 2);
+  assert.match(seamText()[0], /^key clash · /);
+  // It cannot pass the pinned start, and a plain arrow or a key on a row button does not move it.
+  byKey('row:spotify:track:m5').dispatchEvent({ type: 'keydown', key: 'ArrowUp', altKey: true });
+  byKey('row:spotify:track:m5').dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+  byKey('row:spotify:track:m5').dispatchEvent({
+    type: 'keydown',
+    key: 'ArrowDown',
+    altKey: true,
+    target: byKey('lock:spotify:track:m5'),
+  });
+  assert.deepEqual(shown(), ['m1', 'm5', 'm2', 'm3', 'm4']);
+  // The pinned row does not move at all.
+  byKey('row:spotify:track:m1').dispatchEvent({ type: 'keydown', key: 'ArrowDown', altKey: true });
+  assert.deepEqual(shown(), ['m1', 'm5', 'm2', 'm3', 'm4']);
+
+  // The arc pills still select an arc, but the hand-made order stays and the panel says why.
+  byKey('arc:peak-cooldown').click();
+  assert.equal(byKey('arc:peak-cooldown').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(shown(), ['m1', 'm5', 'm2', 'm3', 'm4']);
+  assert.match(
+    document.querySelector('.crate-plan__notice').textContent,
+    /moved tracks by hand.*Peak → Cooldown/,
+  );
+  assert.ok(byKey('reorder'));
+
+  // Lock m5 where it is: focus stays on the lock button and the row carries the flag.
+  byKey('lock:spotify:track:m5').focus();
+  byKey('lock:spotify:track:m5').click();
+  assert.equal(document.activeElement, byKey('lock:spotify:track:m5'));
+  assert.equal(byKey('lock:spotify:track:m5').getAttribute('aria-pressed'), 'true');
+  assert.match(byKey('row:spotify:track:m5').getAttribute('aria-label'), /locked$/);
+  assert.equal(played.length, 0, 'a tool is not a click on the row');
+
+  // Drag m4 (last) upwards. A press that does not travel is not a drag.
+  layOutRows();
+  const dragged = byKey('row:spotify:track:m4');
+  dragged.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientY: 170 });
+  dragged.dispatchEvent({ type: 'pointermove', pointerId: 1, clientY: 168 });
+  assert.equal(dragged.classList.contains('crate-plan__row--dragging'), false);
+  dragged.dispatchEvent({ type: 'pointerup', pointerId: 1, clientY: 168 });
+  assert.deepEqual(shown(), ['m1', 'm5', 'm2', 'm3', 'm4']);
+  dragged.click();
+  assert.deepEqual(played, ['spotify:track:m4'], 'an ordinary click still previews');
+
+  // Dragged to just above m2 (row 2): the row is marked, and so is where it will land.
+  dragged.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientY: 170 });
+  dragged.dispatchEvent({ type: 'pointermove', pointerId: 1, clientY: 85 });
+  assert.equal(dragged.classList.contains('crate-plan__row--dragging'), true);
+  assert.equal(rows()[2].classList.contains('crate-plan__row--drop-before'), true);
+  dragged.dispatchEvent({ type: 'pointerup', pointerId: 1, clientY: 85 });
+  assert.deepEqual(shown(), ['m1', 'm5', 'm4', 'm2', 'm3'], 'm5 is locked and did not shift');
+  assert.equal(
+    document.activeElement,
+    byKey('row:spotify:track:m4'),
+    'focus is on the dropped row',
+  );
+  assert.match(status(), /Title m4 moved to 3 of 5/);
+  assert.equal(String(roughSeams()), /(\d+) clash/.exec(status())[1]);
+  // The click the browser sends after a drop is not a preview.
+  dragged.click();
+  assert.equal(played.length, 1);
+  await settle();
+
+  // A locked row does not drag.
+  layOutRows();
+  const heldRow = byKey('row:spotify:track:m5');
+  heldRow.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientY: 50 });
+  heldRow.dispatchEvent({ type: 'pointermove', pointerId: 1, clientY: 170 });
+  heldRow.dispatchEvent({ type: 'pointerup', pointerId: 1, clientY: 170 });
+  assert.deepEqual(shown(), ['m1', 'm5', 'm4', 'm2', 'm3']);
+
+  // Pin an end from its row.
+  byKey('end:spotify:track:m2').focus();
+  byKey('end:spotify:track:m2').click();
+  assert.deepEqual(shown(), ['m1', 'm5', 'm4', 'm3', 'm2']);
+  assert.equal(document.activeElement, byKey('end:spotify:track:m2'));
+  assert.equal(byKey('lock:spotify:track:m2').disabled, true, 'a pin already holds the row');
+  assert.match(status(), /Title m2 ends the set/);
+
+  // Queue, Save and Copy text all take the order as shown.
+  const order = shown().map((id) => `spotify:track:${id}`);
+  byKey('queue').click();
+  byKey('save').click();
+  byKey('export:text').click();
+  await settle();
+  assert.deepEqual(queued, [order]);
+  assert.deepEqual(created, ['Diaton Set (Custom)']);
+  assert.deepEqual(added[0].tracks, order);
+  assert.deepEqual(
+    clipboard.split('\n').map((line) => /Title (m\d)/.exec(line)[1]),
+    shown(),
+  );
+  assert.match(clipboard.split('\n')[0], /· 8A · 124\.5 BPM$|· 8A · 125 BPM$/);
+
+  // Re-order sequences the two free tracks again; the pins and the lock stay exactly where they are.
+  byKey('reorder').focus();
+  byKey('reorder').click();
+  assert.equal(byKey('reorder'), undefined);
+  assert.equal(document.querySelector('.crate-plan__notice'), null);
+  assert.equal(
+    document.activeElement,
+    document.querySelector('.crate-drawer'),
+    'focus stays in the drawer',
+  );
+  const after = shown();
+  assert.deepEqual([after[0], after[1], after[4]], ['m1', 'm5', 'm2']);
+  assert.match(status(), /re-ordered as Peak → Cooldown/);
+  assert.doesNotMatch(status(), /your order/);
+  // Computed again, so the saved set takes the arc's name.
+  byKey('save').click();
+  await settle();
+  assert.equal(created[1], 'Diaton Set (Peak → Cooldown)');
+});
+
+// --- 7. set builder: show more, artist separation, other sources -------------
+
+test('builder.ts: suggestions are revealed a step at a time and an artist is not suggested straight after themselves', () => {
+  const anchor = { ...plan('a0', '8A', 124.5), artist: 'Bicep' };
+  const pool = [anchor];
+  for (let i = 1; i <= 30; i += 1) pool.push(plan(`c${i}`, i % 2 ? '8A' : '9A', 124 + i / 10));
+  const session = createBuilderSession(anchor, pool);
+
+  assert.equal(session.suggestionCount(), 30);
+  assert.equal(session.suggestions().length, 12);
+  assert.equal(session.moreCount(), 12);
+  const firstPage = session.suggestions().map((s) => s.uri);
+
+  session.showMore();
+  const secondPage = session.suggestions().map((s) => s.uri);
+  assert.equal(secondPage.length, 24);
+  assert.deepEqual(secondPage.slice(0, 12), firstPage, 'more is added below, nothing reshuffles');
+  assert.equal(session.moreCount(), 6);
+  session.showMore();
+  assert.equal(session.suggestions().length, 30);
+  assert.equal(session.moreCount(), 0);
+  session.showMore();
+  assert.equal(session.suggestions().length, 30);
+  // Still ranked best first, all the way down, each with its move and level.
+  const all = session.suggestions();
+  for (let i = 1; i < all.length; i += 1) assert.ok(all[i - 1].score >= all[i].score);
+  assert.ok(all.every((s) => s.move && s.level && typeof s.pitch === 'string'));
+
+  // Anything that re-ranks starts again from the top.
+  session.setBias('build');
+  assert.equal(session.suggestions().length, 12);
+  session.showMore();
+  session.pick(pool[5]);
+  assert.equal(session.suggestions().length, 12);
+  session.showMore();
+  session.undo();
+  assert.equal(session.suggestions().length, 12);
+
+  // Another pool (another playlist): the set so far is kept, and nothing in it is suggested.
+  session.pick(pool[1]);
+  session.showMore();
+  const other = [pool[0], pool[1], plan('z1', '8A', 124.5), plan('z2', '8A', 125)];
+  session.setPool(other);
+  assert.deepEqual(
+    session
+      .suggestions()
+      .map((s) => s.id)
+      .sort(),
+    ['z1', 'z2'],
+  );
+  assert.equal(session.suggestionCount(), 2);
+  assert.equal(session.moreCount(), 0);
+  assert.equal(session.getPicked().length, 2);
+  session.setPool(null);
+  assert.deepEqual(session.suggestions(), []);
+
+  // Artist separation: of two identical candidates, the one by another artist comes first; the
+  // same artist is still suggested, and still beats a track that clashes.
+  const same = { ...plan('same', '8A', 124.5), artist: 'Bicep, Hammer' };
+  const different = { ...plan('diff', '8A', 124.5), artist: 'Overmono' };
+  const clash = { ...plan('clash', '2A', 124.5), artist: 'Overmono' };
+  const ranked = createBuilderSession(anchor, [same, different, clash]).suggestions();
+  assert.deepEqual(
+    ranked.map((s) => s.id),
+    ['diff', 'same', 'clash'],
+  );
+  assert.ok(ranked[0].score > ranked[1].score);
+});
+
+test('builder.ts: another source is loaded only on request, with progress, a working cancel and the cap said out loud', async (t) => {
+  const notifications = [];
+  const listing = [];
+  let gate = null; // when set, the big playlist's listing waits on it
+  const bigItems = Array.from({ length: 30 }, (_, i) => ({
+    track: { uri: `spotify:track:b${i}`, name: `Big ${i}`, artists: [{ name: `Artist ${i}` }] },
+  }));
+  // The anchor is in the other playlist too; it must never be suggested back.
+  bigItems[3] = { track: { uri: 'spotify:track:u1', name: 'One', artists: [{ name: 'A' }] } };
+  const hugeItems = Array.from({ length: 2100 }, (_, i) => ({
+    track: { uri: `spotify:track:h${i}`, name: `Huge ${i}`, artists: [{ name: `H ${i}` }] },
+  }));
+
+  const Spicetify = {
+    showNotification: (msg, isError) => notifications.push({ msg, isError }),
+    Platform: {
+      History: { location: { pathname: '/playlist/pl-src' } },
+      AuthorizationAPI: { getState: () => ({ token: { accessToken: 'test-token' } }) },
+      PlayerAPI: { addToQueue: async () => {} },
+      RootlistAPI: {
+        getContents: async () => ({
+          items: [
+            { type: 'playlist', uri: 'spotify:playlist:big', name: 'Big one' },
+            {
+              type: 'folder',
+              name: 'Folder',
+              items: [
+                { type: 'playlist', uri: 'spotify:playlist:huge', name: 'Huge one' },
+                { type: 'playlist', uri: 'spotify:playlist:broken', name: 'Broken one' },
+              ],
+            },
+          ],
+        }),
+      },
+      PlaylistAPI: {
+        getContents: async (uri, { offset, limit }) => {
+          listing.push(uri);
+          if (uri === 'spotify:playlist:big') {
+            if (gate) await gate.promise;
+            return { items: bigItems.slice(offset, offset + limit), totalLength: bigItems.length };
+          }
+          if (uri === 'spotify:playlist:huge') {
+            return {
+              items: hugeItems.slice(offset, offset + limit),
+              totalLength: hugeItems.length,
+            };
+          }
+          if (uri === 'spotify:playlist:broken') throw new Error('boom');
+          return {
+            totalLength: 3,
+            items: [
+              { track: { uri: 'spotify:track:u1', name: 'One', artists: [{ name: 'A' }] } },
+              { track: { uri: 'spotify:track:u2', name: 'Two', artists: [{ name: 'B' }] } },
+              { track: { uri: 'spotify:track:u3', name: 'Three', artists: [{ name: 'C' }] } },
+            ],
+          };
+        },
+      },
+    },
+  };
+  const { document } = installGlobals(t, { Spicetify });
+  const { clearAllCache } = await import('../src/data/trackCache.ts');
+  const { resetMetadataState } = await import('../src/spotify/metadata.ts');
+  const warn = console.warn;
+  console.warn = () => {};
+  t.after(async () => {
+    console.warn = warn;
+    resetMetadataState();
+    await clearAllCache();
+  });
+  for (const id of ['u1', 'u2', 'u3']) {
+    trackDb[id] = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 124.5, energy: 50 };
+  }
+  // Key data for everything else comes from the "network", a batch at a time, optionally held.
+  let batches = 0;
+  let batchGate = null;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/audio-features')) {
+      batches += 1;
+      if (batchGate) await batchGate.promise;
+      const ids = new URL(url).searchParams.get('ids').split(',');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          audio_features: ids.map((id) => ({ id, key: 9, mode: 0, tempo: 125.5, energy: 50 })),
+        }),
+      };
+    }
+    return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array(0).buffer };
+  };
+  const makeGate = () => {
+    let open;
+    const promise = new Promise((resolve) => {
+      open = resolve;
+    });
+    return { promise, open };
+  };
+
+  const byKey = (key) =>
+    document.querySelectorAll('[data-crate-focus]').find((n) => n.dataset.crateFocus === key);
+  const addRows = () =>
+    document
+      .querySelectorAll('[data-crate-focus]')
+      .map((n) => n.dataset.crateFocus)
+      .filter((key) => key.startsWith('add:'));
+  const notes = () => document.querySelectorAll('.crate-source__note').map((n) => n.textContent);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const until = async (check) => {
+    for (let i = 0; i < 400 && !check(); i += 1) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(check(), 'timed out waiting for the panel');
+  };
+  const choose = (uri) => {
+    const select = byKey('source');
+    select.value = uri;
+    select.dispatchEvent({ type: 'change' });
+  };
+
+  await openSetBuilder('spotify:track:u1');
+  await settle();
+
+  // The picker lists this list and the user's playlists, folders opened. This client has no
+  // Liked Songs API, which is said plainly instead of offering a source that cannot load.
+  const options = byKey('source').querySelectorAll('option');
+  assert.deepEqual(
+    options.map((o) => [o.value, o.textContent]),
+    [
+      ['this-list', 'This list'],
+      ['spotify:playlist:big', 'Big one'],
+      ['spotify:playlist:huge', 'Huge one'],
+      ['spotify:playlist:broken', 'Broken one'],
+    ],
+  );
+  assert.deepEqual(notes(), [
+    'This Spotify client cannot list Liked Songs, so that source is not offered.',
+  ]);
+  assert.deepEqual(addRows(), ['add:spotify:track:u2', 'add:spotify:track:u3']);
+  assert.equal(byKey('more'), undefined);
+
+  // Picking a source loads nothing: it offers Load, and says what loading will do.
+  const listedBefore = listing.length;
+  choose('spotify:playlist:big');
+  assert.equal(listing.length, listedBefore, 'choosing is not loading');
+  assert.equal(byKey('source').value, 'spotify:playlist:big');
+  assert.ok(byKey('source-load'));
+  assert.match(
+    document.querySelector('.crate-source__line').textContent,
+    /up to the 2,000 most recently added/,
+  );
+  assert.deepEqual(addRows(), ['add:spotify:track:u2', 'add:spotify:track:u3'], 'still this list');
+
+  // Load, then Cancel while the list is being read: back on this list, nothing switched.
+  gate = makeGate();
+  byKey('source-load').focus();
+  byKey('source-load').click();
+  assert.equal(byKey('source-load'), undefined);
+  assert.ok(byKey('source-cancel'));
+  assert.match(
+    document.querySelector('.crate-source__line').textContent,
+    /Reading the track list…/,
+  );
+  byKey('source-cancel').click();
+  assert.equal(byKey('source-cancel'), undefined);
+  assert.equal(byKey('source').value, 'this-list');
+  gate.open();
+  gate = null;
+  await settle();
+  await settle();
+  assert.deepEqual(addRows(), ['add:spotify:track:u2', 'add:spotify:track:u3']);
+  assert.equal(batches, 0, 'a cancelled load fetches no key data');
+
+  // Load again and hold the key data: progress is shown as a count, with Cancel beside it.
+  batchGate = makeGate();
+  choose('spotify:playlist:big');
+  byKey('source-load').click();
+  await until(() => batches === 1);
+  assert.match(
+    document.querySelector('.crate-source__line').textContent,
+    /Loading key and BPM… 0 \/ 29/,
+  );
+  assert.ok(byKey('source-cancel'));
+  // Picking another source mid-load abandons this one.
+  choose('spotify:playlist:huge');
+  assert.equal(byKey('source-cancel'), undefined);
+  assert.ok(byKey('source-load'));
+  batchGate.open();
+  batchGate = null;
+  await settle();
+  await settle();
+  assert.deepEqual(
+    addRows(),
+    ['add:spotify:track:u2', 'add:spotify:track:u3'],
+    'the abandoned load never lands',
+  );
+
+  // A load that runs to the end switches the suggestions over, a dozen at a time.
+  choose('spotify:playlist:big');
+  byKey('source-load').click();
+  await until(() => addRows().length === 12);
+  assert.equal(byKey('source').value, 'spotify:playlist:big');
+  assert.equal(byKey('source-load'), undefined);
+  assert.ok(addRows().every((key) => key.startsWith('add:spotify:track:b')));
+  const label = document.querySelectorAll('.crate-drawer__label').map((n) => n.textContent);
+  assert.ok(label.includes('Suggestions · 12 of 29'), label.join(' | '));
+
+  // Show more keeps focus on the button while there is more, and reveals the rest in steps.
+  assert.equal(byKey('more').textContent, 'Show 12 more');
+  byKey('more').focus();
+  byKey('more').click();
+  assert.equal(addRows().length, 24);
+  assert.equal(document.activeElement, byKey('more'));
+  assert.equal(byKey('more').textContent, 'Show 5 more');
+  byKey('more').click();
+  assert.equal(addRows().length, 29);
+  assert.equal(byKey('more'), undefined);
+  // The anchor is in that playlist and already in the set: never suggested, whatever the source.
+  assert.ok(!addRows().includes('add:spotify:track:u1'));
+  // Nor is a track added from it, once added.
+  byKey('add:spotify:track:b0').click();
+  await settle();
+  assert.ok(!addRows().includes('add:spotify:track:b0'));
+  assert.equal(addRows().length, 12, 'a pick starts the list from the top again');
+
+  // Going back to a source already loaded is immediate, with no second load.
+  const listedNow = listing.length;
+  choose('this-list');
+  assert.deepEqual(addRows(), ['add:spotify:track:u2', 'add:spotify:track:u3']);
+  choose('spotify:playlist:big');
+  assert.equal(byKey('source-load'), undefined);
+  assert.equal(addRows().length, 12);
+  assert.equal(listing.length, listedNow);
+
+  // A source over the cap loads its most recent 2,000 and the panel says so.
+  choose('spotify:playlist:huge');
+  byKey('source-load').click();
+  await until(() => notes().some((note) => /most recently added/.test(note)));
+  assert.ok(
+    notes().includes('Only the 2,000 most recently added of 2,100 tracks are loaded.'),
+    notes().join(' | '),
+  );
+  assert.ok(addRows().every((key) => /^add:spotify:track:h\d+$/.test(key)));
+  byKey('more').click();
+  const hugeIds = addRows().map((key) => Number(key.replace('add:spotify:track:h', '')));
+  assert.ok(
+    hugeIds.every((n) => n >= 100),
+    'the oldest hundred were not loaded',
+  );
+
+  // A source that fails to load says so and leaves the suggestions where they were.
+  choose('spotify:playlist:broken');
+  byKey('source-load').click();
+  await until(() => notes().some((note) => /Could not load/.test(note)));
+  assert.ok(
+    notes().includes('Could not load Broken one: boom. Still suggesting from Huge one.'),
+    notes().join(' | '),
+  );
+  assert.equal(byKey('source').value, 'spotify:playlist:huge');
+  assert.equal(addRows().length, 24, 'what was showing is still showing');
+
+  // Closing the drawer mid-load stops it: nothing lands afterwards and nothing is reported.
+  clearContextCache();
+  gate = makeGate();
+  choose('spotify:playlist:big');
+  // Loaded once already in this session, so it switches straight back without a request.
+  assert.equal(byKey('source-load'), undefined);
+  closeDrawer();
+  gate.open();
+  gate = null;
+
+  await openSetBuilder('spotify:track:u1');
+  await settle();
+  gate = makeGate();
+  choose('spotify:playlist:big');
+  byKey('source-load').click();
+  closeDrawer();
+  gate.open();
+  gate = null;
+  await settle();
+  await settle();
+  assert.equal(isDrawerOpen(), false);
+  assert.equal(notifications.length, 0);
+});
+
+test('builder.ts: with no playlist or library API the builder stays on this list and says why', async (t) => {
+  const { document } = installGlobals(t, {
+    Spicetify: {
+      showNotification: () => {},
+      Platform: {
+        History: { location: { pathname: '/playlist/pl-bare' } },
+        PlaylistAPI: {
+          getContents: async () => ({
+            totalLength: 2,
+            items: [
+              { track: { uri: 'spotify:track:u1', name: 'One', artists: [{ name: 'A' }] } },
+              { track: { uri: 'spotify:track:u2', name: 'Two', artists: [{ name: 'B' }] } },
+            ],
+          }),
+        },
+      },
+    },
+  });
+  t.after(() => {
+    delete trackDb.u1;
+    delete trackDb.u2;
+  });
+  trackDb.u1 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 124, energy: 50 };
+  trackDb.u2 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 125, energy: 55 };
+
+  await openSetBuilder('spotify:track:u1');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const select = document
+    .querySelectorAll('[data-crate-focus]')
+    .find((n) => n.dataset.crateFocus === 'source');
+  assert.deepEqual(
+    select.querySelectorAll('option').map((o) => o.textContent),
+    ['This list'],
+  );
+  assert.deepEqual(
+    document.querySelectorAll('.crate-source__note').map((n) => n.textContent),
+    [
+      'This Spotify client cannot list Liked Songs or your playlists, so suggestions come from this list.',
+    ],
+  );
+  assert.ok(
+    document
+      .querySelectorAll('[data-crate-focus]')
+      .some((n) => n.dataset.crateFocus === 'add:spotify:track:u2'),
+  );
+});

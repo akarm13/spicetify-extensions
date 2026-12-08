@@ -216,7 +216,7 @@ test('circuit breaker trips on 403, stops 101x storm, and preserves kind-10 meta
   assert.equal(r1.v, CACHE_SCHEMA_VERSION);
   assert.equal(r1.key, 9);
   assert.equal(r1.mode, 0);
-  assert.equal(r1.tempo, 126);
+  assert.equal(r1.tempo, 126.2, 'the mixing data tempo keeps its decimal');
   assert.equal(r1.popularity, 81);
   assert.equal(r1.release_date, '2024');
   assert.equal(r1.isrc, 'USAAA2400001');
@@ -382,6 +382,10 @@ test("Spotify's mixing data wins over audio-features for key and tempo", async (
   assert.equal(info.mode, 1);
   assert.equal(info.tempo, 128);
   assert.equal(info.energy, 81, 'descriptors still come from audio-features');
+  // The reading that lost is kept: whether the two agree is the only confidence there is.
+  assert.equal(info.altKey, 7, 'G');
+  assert.equal(info.altMode, 1);
+  assert.equal(info.altTempo, 124.2);
 });
 
 // --- A request that failed is not the same as Spotify having no data ---
@@ -790,4 +794,231 @@ test('a failed IndexedDB write is reported once per session', async (t) => {
   const saves = warn.mock.calls.filter((call) => String(call.arguments[0]).includes('IndexedDB'));
   assert.equal(saves.length, 1);
   assert.equal(trackDb.idbw2.tempo, 126, 'the data is still served from memory');
+});
+
+// --- Both readings, and tempo to one decimal ---
+
+/** A fetch stub: `features` and `attributes` map a track id to a reading, or are null to fail. */
+function twoSources({ features, attributes }) {
+  return async (url, init) => {
+    if (String(url).includes('/audio-features')) {
+      if (!features) return { ok: false, status: 503, headers: new Headers() };
+      const ids = new URL(url).searchParams.get('ids').split(',');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          audio_features: ids.map((id) => (features[id] ? { id, ...features[id] } : null)),
+        }),
+      };
+    }
+    if (!init.body.includes(0xde)) return okBytes(new Uint8Array(0));
+    if (!attributes) return { ok: false, status: 503, headers: new Headers() };
+    return okBytes(
+      makeKind222Response(Object.entries(attributes).map(([id, reading]) => ({ id, ...reading }))),
+    );
+  };
+}
+
+function setupTwoSources(t) {
+  setupSpotifyEnv(t);
+  resetMetadataState();
+  t.mock.method(console, 'warn', () => {});
+  // See the circuit breaker test: a random 0xde in the task id would misroute a request.
+  t.mock.method(globalThis.crypto, 'getRandomValues', (array) => array.fill(0));
+}
+
+test('tempo is stored to one decimal from both sources', async (t) => {
+  setupTwoSources(t);
+  await clearAllCache();
+
+  globalThis.fetch = twoSources({
+    features: {
+      dec1: { key: 9, mode: 0, tempo: 127.449, energy: 0.8 },
+      dec2: { key: 9, mode: 0, tempo: 123.96, energy: 0.8 },
+    },
+    attributes: { dec1: { bpm: 127.56, keyName: 'A', mode: 0 } },
+  });
+
+  const [both, featuresOnly] = await getTrackInfoBatch(['dec1', 'dec2']);
+  assert.equal(both.tempo, 127.6);
+  assert.equal(both.tempoSource, 'attributes');
+  assert.equal(both.altTempo, 127.4);
+  assert.equal(featuresOnly.tempo, 124, 'a value that rounds to a whole number is one');
+  assert.equal(featuresOnly.tempoSource, 'features');
+  assert.equal(featuresOnly.altTempo, undefined);
+});
+
+test('a second reading is kept only where both sources have one', async (t) => {
+  setupTwoSources(t);
+  await clearAllCache();
+
+  globalThis.fetch = twoSources({
+    features: {
+      agree: { key: 9, mode: 0, tempo: 128, energy: 0.8 },
+      attrOnly: { key: -1, mode: -1, tempo: 0, energy: 0.8 },
+      featOnly: { key: 4, mode: 1, tempo: 122.3, energy: 0.8 },
+      keyOnly: { key: 4, mode: 1, tempo: 122.3, energy: 0.8 },
+    },
+    attributes: {
+      agree: { bpm: 128, keyName: 'A', mode: 0 },
+      attrOnly: { bpm: 126, keyName: 'A', mode: 0 },
+      // Mixing data with a tempo and no key: the key has one reading, the tempo two.
+      keyOnly: { bpm: 61 },
+    },
+  });
+
+  const [agree, attrOnly, featOnly, keyOnly] = await getTrackInfoBatch([
+    'agree',
+    'attrOnly',
+    'featOnly',
+    'keyOnly',
+  ]);
+
+  // Agreement is stored as a second reading too: it is how "both agree" differs from "only one".
+  assert.deepEqual([agree.altKey, agree.altMode, agree.altTempo], [9, 0, 128]);
+
+  assert.equal(attrOnly.keySource, 'attributes');
+  assert.equal('altKey' in attrOnly, false);
+  assert.equal('altMode' in attrOnly, false);
+  assert.equal('altTempo' in attrOnly, false);
+
+  assert.equal(featOnly.keySource, 'features');
+  assert.equal(featOnly.tempo, 122.3);
+  assert.equal('altKey' in featOnly, false);
+  assert.equal('altTempo' in featOnly, false);
+
+  assert.equal(keyOnly.keySource, 'features');
+  assert.equal('altKey' in keyOnly, false);
+  assert.equal(keyOnly.tempo, 61);
+  assert.equal(keyOnly.tempoSource, 'attributes');
+  assert.equal(keyOnly.altTempo, 122.3);
+});
+
+test('each source keeps its reading when a later fetch lacks it', async (t) => {
+  setupTwoSources(t);
+  await clearAllCache();
+  t.mock.timers.enable({ apis: ['Date'], now: 5_000_000 });
+
+  const features = { cf1: { key: 7, mode: 1, tempo: 124.2, energy: 0.8 } };
+  const attributes = { cf1: { bpm: 128, keyName: 'F#', mode: 1 } };
+  globalThis.fetch = twoSources({ features, attributes });
+
+  const first = await getTrackInfo('cf1');
+  assert.deepEqual([first.key, first.altKey, first.tempo, first.altTempo], [6, 7, 128, 124.2]);
+
+  // The mixing data cannot be reached: its reading still leads, and the row does not flip to the
+  // older estimate because one request failed.
+  trackDb.cf1 = { ...first, partial: true, fetchedAt: 0 };
+  globalThis.fetch = twoSources({
+    features: { cf1: { key: 2, mode: 1, tempo: 125, energy: 0.8 } },
+    attributes: null,
+  });
+  const second = await getTrackInfo('cf1');
+  assert.equal(second.key, 6);
+  assert.equal(second.keySource, 'attributes');
+  assert.equal(second.source, 'audio-attributes-v2');
+  assert.equal(second.altKey, 2, "audio-features' new reading replaces its old one");
+  assert.equal(second.tempo, 128);
+  assert.equal(second.altTempo, 125);
+  assert.equal(second.partial, true);
+
+  // audio-features cannot be reached: the reading that lost is carried forward as it was.
+  trackDb.cf1 = { ...second, fetchedAt: 0 };
+  globalThis.fetch = twoSources({ features: null, attributes });
+  const third = await getTrackInfo('cf1');
+  assert.deepEqual([third.key, third.altKey, third.altMode], [6, 2, 1]);
+  assert.deepEqual([third.tempo, third.altTempo], [128, 125]);
+
+  // Both answer and neither has anything now: nothing known is overwritten with nothing.
+  trackDb.cf1 = { ...third, fetchedAt: 0 };
+  globalThis.fetch = twoSources({
+    features: { cf1: { key: -1, mode: -1, tempo: 0, energy: 0.7 } },
+    attributes: {},
+  });
+  const fourth = await getTrackInfo('cf1');
+  assert.deepEqual([fourth.key, fourth.mode, fourth.altKey, fourth.altMode], [6, 1, 2, 1]);
+  assert.deepEqual([fourth.tempo, fourth.altTempo], [128, 125]);
+  assert.equal(fourth.keySource, 'attributes');
+  assert.equal(fourth.energy, 70);
+});
+
+test('a record from the previous schema resolves again once and gains the second reading', async (t) => {
+  setupTwoSources(t);
+  await clearAllCache();
+
+  // What 1.0.3 cached: the mixing data's key and a whole-number tempo, and nothing of the other.
+  trackDb.up1 = {
+    v: CACHE_SCHEMA_VERSION - 1,
+    source: 'audio-attributes-v2',
+    fetchedAt: Date.now(),
+    key: 6,
+    mode: 1,
+    tempo: 128,
+    keySource: 'attributes',
+    tempoSource: 'attributes',
+    energy: 81,
+  };
+  assert.equal(isInfoComplete(trackDb.up1), false);
+
+  let requests = 0;
+  const reply = twoSources({
+    features: { up1: { key: 7, mode: 1, tempo: 124.2, energy: 0.81 } },
+    attributes: { up1: { bpm: 127.6, keyName: 'F#', mode: 1 } },
+  });
+  globalThis.fetch = async (...args) => {
+    requests += 1;
+    return reply(...args);
+  };
+
+  const info = await getTrackInfo('up1');
+  assert.equal(info.v, CACHE_SCHEMA_VERSION);
+  assert.equal(info.tempo, 127.6);
+  assert.deepEqual([info.key, info.altKey, info.altMode, info.altTempo], [6, 7, 1, 124.2]);
+  assert.equal(isInfoComplete(info), true);
+
+  const after = requests;
+  await getTrackInfo('up1');
+  assert.equal(requests, after, 'once is enough');
+});
+
+test('the popover reading keeps the one it replaces as the second reading', async (t) => {
+  setupTwoSources(t);
+  await clearAllCache();
+
+  const partial = {
+    v: CACHE_SCHEMA_VERSION,
+    source: 'audio-features',
+    fetchedAt: 1234,
+    key: 7,
+    mode: 1,
+    tempo: 124.2,
+    keySource: 'features',
+    tempoSource: 'features',
+    partial: true,
+  };
+  trackDb.alt1 = partial;
+  // A record from before provenance was kept: its label says the key came from audio-features.
+  trackDb.alt2 = { v: 3, source: 'audio-features', key: 7, mode: 1, tempo: 124 };
+  globalThis.fetch = twoSources({
+    features: null,
+    attributes: {
+      alt1: { bpm: 127.56, keyName: 'F#', mode: 1 },
+      alt2: { bpm: 127.56, keyName: 'F#', mode: 1 },
+    },
+  });
+
+  const comparison = await getTrackSourceComparison('alt1');
+  assert.equal(comparison.keyMatches, false);
+  assert.equal(comparison.tempoDiff, 3.4, 'in tenths, not between two rounded numbers');
+  const after = trackDb.alt1;
+  assert.deepEqual([after.key, after.mode, after.altKey, after.altMode], [6, 1, 7, 1]);
+  assert.deepEqual([after.tempo, after.altTempo], [127.6, 124.2]);
+
+  await getTrackSourceComparison('alt2');
+  const legacy = trackDb.alt2;
+  assert.deepEqual([legacy.key, legacy.altKey, legacy.altMode], [6, 7, 1]);
+  assert.equal(legacy.tempo, 127.6);
+  assert.equal(legacy.altTempo, undefined, 'the label never said where the tempo came from');
+  assert.equal(legacy.v, 3, 'still due to be resolved in full');
 });

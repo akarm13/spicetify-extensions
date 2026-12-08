@@ -1,6 +1,7 @@
 import { CONFIG } from '../config.ts';
+import { CACHE_SCHEMA_VERSION, trackDb } from '../data/trackCache.ts';
+import { describeKeyConfidence } from '../music/format.ts';
 import {
-  camelotFromKey,
   compatibleKeys,
   describeCamelot,
   scaleNotes,
@@ -17,8 +18,8 @@ import { chipStyle } from './tokens.ts';
 /**
  * Hover/focus popover for the key chip: the key in full with its tempo, the scale on a one-octave
  * keyboard with copyable spelled notes, the four neighbours it mixes with (each named by its move,
- * and a click filters to it), Show matches / Build a set, and the honest one-line accuracy note
- * (plus a lazy disagreement check against AUDIO_ATTRIBUTES_V2).
+ * and a click filters to it), Show matches / Build a set, and the note that says how far to trust
+ * the key: whether Spotify's two analyses agree, and what the other one says when they do not.
  *
  * Mounted on `document.body` so virtualized row clipping cannot cut it off, with managed Tab
  * hand-off so keyboard users reach every control inside the dialog.
@@ -57,6 +58,49 @@ function sourceNoteText(source) {
     return "Spotify's mixing data, as in its Mix view · still an estimate";
   }
   return "Spotify's older estimate · about 1 in 6 keys is wrong";
+}
+
+/** The cached record behind a chip, when the chip names a track that has one. */
+function recordFor(uri) {
+  if (!uri || !uri.startsWith('spotify:track:')) return null;
+  const id = uri.split(':')[2];
+  return (id && trackDb[id]) || null;
+}
+
+/**
+ * Whether the mixing data is worth asking for on hover. A record with both readings already says
+ * whether they agree. One with a single reading needs the question only if the mixing data may not
+ * have been asked: it was unreachable when the record was written (`partial`), or the record
+ * predates the schema that keeps both readings. Otherwise Spotify was asked and has no second key,
+ * and asking again on every hover would learn nothing.
+ */
+function needsSecondReading(record) {
+  if (!record || record.keySource === 'attributes') return false;
+  if (Number.isInteger(record.altKey)) return false;
+  return Boolean(record.partial) || !(record.v >= CACHE_SCHEMA_VERSION) || !record.keySource;
+}
+
+/**
+ * The note under the actions: what stands behind this key. Built from the record's two readings
+ * when there is one; a chip with no record behind it keeps the general line about its source.
+ */
+function fillNote(note, record, source) {
+  note.textContent = '';
+  note.className = 'crate-popover__note';
+  note.innerHTML = ICON_INFO;
+  if (!record) {
+    note.appendChild(el('span', '', sourceNoteText(source)));
+    return;
+  }
+  const confidence = describeKeyConfidence(record, {
+    showKey: CONFIG.key,
+    showCamelot: CONFIG.camelot,
+  });
+  if (confidence.keyClass === 'other') note.classList.add('crate-popover__note--uncertain');
+  const lines = el('span', 'crate-popover__note-lines');
+  lines.appendChild(el('span', '', confidence.text));
+  if (confidence.tempoText) lines.appendChild(el('span', '', confidence.tempoText));
+  note.appendChild(lines);
 }
 
 const WHITE_KEYS = [0, 2, 4, 5, 7, 9, 11];
@@ -169,8 +213,10 @@ function moveButton(code, move, tempo) {
 function render(info, meta) {
   popover.textContent = '';
 
-  const tempo = tempoReadings(meta.tempo);
-  const validTempo = tempo.bpm ?? null;
+  // One decimal here when the stored tempo has one; the rows and the player bar keep whole numbers.
+  const tempo = tempoReadings(meta.tempo, { precise: true });
+  // What the filter computes with is the stored tempo, not the figure printed above it.
+  const validTempo = tempo.bpm ? meta.tempo : null;
 
   // Header: the badge, the key in full, the tempo and its other reading.
   const head = el('div', 'crate-popover__head');
@@ -246,45 +292,31 @@ function render(info, meta) {
   }
   popover.appendChild(actions);
 
-  // Honesty note (DESIGN.md), kept to one quiet line.
+  // Honesty note (DESIGN.md): quiet, and specific about this track where the record allows it.
   const note = el('div', 'crate-popover__note');
-  note.innerHTML = ICON_INFO;
-  note.appendChild(el('span', '', sourceNoteText(meta.source)));
+  const record = recordFor(meta.uri);
+  fillNote(note, record, meta.source);
   popover.appendChild(note);
 
-  // Lazy single-track disagreement check when the cached key came from `audio-features`.
-  if (
-    meta.uri &&
-    meta.uri.startsWith('spotify:track:') &&
-    (meta.source === 'audio-features' || meta.source === 'features')
-  ) {
+  // Lazy single-track check, only for a record whose mixing data may never have been asked for.
+  // The reading is written back to the record, so the note is rebuilt from that and not from the
+  // reply, and the next hover finds both readings already there.
+  if (needsSecondReading(record)) {
     const trackId = meta.uri.split(':')[2];
-    if (trackId) {
-      compareController = new AbortController();
-      const { signal } = compareController;
-      const targetChip = activeChip;
-      getTrackSourceComparison(trackId, { signal })
-        .then((result) => {
-          if (signal.aborted || !popover || popover.hidden || activeChip !== targetChip) return;
-          if (!result || result.keyMatches !== false || !result.attributes) return;
-          const attrCode = camelotFromKey(result.attributes.key, result.attributes.mode);
-          if (!attrCode) return;
-          const attrBpm = tempoReadings(result.attributes.tempo).bpm;
-          const tempoNote =
-            result.tempoDiff != null && result.tempoDiff >= 2 && attrBpm ? ` · ${attrBpm} BPM` : '';
-          popover.appendChild(
-            el(
-              'div',
-              'crate-popover__disagree',
-              `Spotify mixing view reads ${attrCode}${tempoNote}`,
-            ),
-          );
-          position();
-        })
-        .catch(() => {
-          // Silent on abort or network failure; the primary estimate is already displayed.
-        });
-    }
+    compareController = new AbortController();
+    const { signal } = compareController;
+    const targetChip = activeChip;
+    getTrackSourceComparison(trackId, { signal })
+      .then(() => {
+        if (signal.aborted || !popover || popover.hidden || activeChip !== targetChip) return;
+        const updated = recordFor(meta.uri);
+        if (!updated || updated === record) return;
+        fillNote(note, updated, meta.source);
+        position();
+      })
+      .catch(() => {
+        // Silent on abort or network failure; the note already says there is one reading.
+      });
   }
 }
 

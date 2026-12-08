@@ -5,6 +5,8 @@ import {
   UNKNOWN,
   accidentalGlyph,
   camelotFromKey,
+  classifyKeyReadings,
+  classifyTempoReadings,
   compatibleKeys,
   describeCamelot,
   isCamelotCode,
@@ -273,4 +275,122 @@ test('tempo readings offer the other half of the ambiguity without rounding drif
   assert.deepEqual(tempoReadings(null), { bpm: null, alternate: null });
   assert.deepEqual(tempoReadings(0), { bpm: null, alternate: null });
   assert.deepEqual(tempoReadings(0.4), { bpm: null, alternate: null });
+});
+
+test('the popover reading keeps one decimal only when the stored tempo has one', () => {
+  const precise = (tempo) => tempoReadings(tempo, { precise: true });
+  assert.deepEqual(precise(127.6), { bpm: 127.6, alternate: { bpm: 63.8, label: 'half-time' } });
+  assert.deepEqual(precise(87.4), { bpm: 87.4, alternate: { bpm: 174.8, label: 'double-time' } });
+  // The half of a tempo with one decimal can have two; it is still shown with one.
+  assert.deepEqual(precise(127.5).alternate, { bpm: 63.8, label: 'half-time' });
+  assert.deepEqual(precise(100.5), { bpm: 100.5, alternate: null });
+
+  // A whole tempo reads exactly as it does without the option, odd halves included.
+  for (const whole of [128, 143, 70, 100, 174]) {
+    assert.deepEqual(precise(whole), tempoReadings(whole), `precise(${whole})`);
+  }
+  // A value that only looks fractional (stored tempos have one decimal) is whole too.
+  assert.deepEqual(precise(128.04), { bpm: 128, alternate: { bpm: 64, label: 'half-time' } });
+
+  // Which alternate exists is decided on the whole number, so both readings agree at the edges.
+  assert.equal(precise(119.6).alternate.label, 'half-time');
+  assert.equal(tempoReadings(119.6).alternate.label, 'half-time');
+  assert.equal(precise(89.4).alternate.label, 'double-time');
+  assert.equal(precise(89.6).alternate, null);
+
+  // Without the option nothing changes: rows and the player bar keep whole numbers.
+  assert.equal(tempoReadings(127.6).bpm, 128);
+  for (const bad of [null, undefined, NaN, Infinity, 0, -120, 0.4]) {
+    assert.deepEqual(precise(bad), { bpm: null, alternate: null }, `precise(${String(bad)})`);
+  }
+});
+
+test('two key readings are classed by how they differ, the way detectors actually differ', () => {
+  // Readings as [key, mode] pairs; 0 = minor, 1 = major.
+  const A_MINOR = [9, 0]; // 8A
+  const table = [
+    [A_MINOR, [9, 0], 'same'],
+    [A_MINOR, [0, 1], 'relative'], // C major, 8B: the same seven notes
+    [[0, 1], A_MINOR, 'relative'],
+    [A_MINOR, [4, 0], 'fifth'], // E minor, 9A: the dominant
+    [A_MINOR, [2, 0], 'fifth'], // D minor, 7A: the subdominant
+    [[9, 1], [4, 1], 'fifth'], // A major 11B and E major 12B
+    [[4, 0], [11, 0], 'fifth'], // 9A and 10A
+    [[4, 1], [11, 1], 'fifth'], // 12B and 1B: the wheel wraps
+    [[11, 1], [4, 1], 'fifth'],
+    [A_MINOR, [9, 1], 'other'], // A major, 11B: same tonic, three steps round
+    [A_MINOR, [7, 1], 'other'], // G major, 9B: one step round but the other letter
+    [A_MINOR, [11, 0], 'other'], // B minor, 10A: two steps
+    [A_MINOR, [3, 0], 'other'], // E♭ minor, 2A: the tritone
+    [[6, 1], [7, 1], 'other'], // F♯ and G major: a semitone apart
+  ];
+  for (const [[key, mode], [altKey, altMode], expected] of table) {
+    assert.equal(
+      classifyKeyReadings(key, mode, altKey, altMode),
+      expected,
+      `${camelotFromKey(key, mode)} against ${camelotFromKey(altKey, altMode)}`,
+    );
+  }
+
+  // Every pair on the wheel gets exactly one class, and the classes are symmetric.
+  const counts = { same: 0, relative: 0, fifth: 0, other: 0 };
+  for (let key = 0; key < 12; key += 1) {
+    for (const mode of [0, 1]) {
+      for (let altKey = 0; altKey < 12; altKey += 1) {
+        for (const altMode of [0, 1]) {
+          const there = classifyKeyReadings(key, mode, altKey, altMode);
+          assert.equal(there, classifyKeyReadings(altKey, altMode, key, mode));
+          counts[there] += 1;
+        }
+      }
+    }
+  }
+  // 24 keys: each is itself once, has one relative and two fifths, and disagrees with the other 20.
+  assert.deepEqual(counts, { same: 24, relative: 24, fifth: 48, other: 480 });
+
+  // One reading, or none: there is nothing to compare.
+  for (const [altKey, altMode] of [
+    [undefined, undefined],
+    [null, null],
+    [-1, -1],
+    [9, -1],
+    [12, 0],
+    [9.5, 0],
+  ]) {
+    assert.equal(classifyKeyReadings(9, 0, altKey, altMode), 'single');
+  }
+  assert.equal(classifyKeyReadings(-1, -1, 9, 0), 'single');
+  assert.equal(classifyKeyReadings(undefined, undefined, undefined, undefined), 'single');
+});
+
+test('two tempo readings are the same, one pulse counted two ways, or a disagreement', () => {
+  const table = [
+    [128, 128, 'same'],
+    [127.6, 128, 'same'],
+    [128, 127, 'same'],
+    [126.4, 127.4, 'same'], // exactly 1 apart, which binary tenths make a hair more than 1
+    [128, 126.9, 'other'],
+    [128, 124.2, 'other'],
+    [64, 128, 'double'],
+    [64, 127.5, 'double'],
+    [64, 129.9, 'double'], // within 1 BPM at the slower tempo
+    [64, 130.2, 'other'],
+    [128, 64, 'half'],
+    [127.5, 64, 'half'],
+    [174, 87.4, 'half'],
+    [128, 62.8, 'other'],
+    [120, 180, 'other'], // a 3:2 reading is a real disagreement
+  ];
+  for (const [tempo, altTempo, expected] of table) {
+    assert.equal(classifyTempoReadings(tempo, altTempo), expected, `${tempo} against ${altTempo}`);
+  }
+  // Half and double are each other's mirror.
+  assert.equal(classifyTempoReadings(87.4, 174), 'double');
+
+  for (const bad of [null, undefined, NaN, Infinity, 0, -128, '128']) {
+    assert.equal(classifyTempoReadings(128, bad), 'single', `alt ${String(bad)}`);
+    assert.equal(classifyTempoReadings(bad, 128), 'single', `tempo ${String(bad)}`);
+  }
+  // The tolerance is the caller's to widen.
+  assert.equal(classifyTempoReadings(128, 126, 2), 'same');
 });

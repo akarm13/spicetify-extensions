@@ -4,7 +4,13 @@ import { camelotFromKey, keyName, tempoReadings } from '../music/theory.ts';
 import { formatBpm, formatKeyLabel, formatMetaStats } from '../music/format.ts';
 import { assessTransition, transitionWord } from '../music/mixing.ts';
 import { el } from '../utils/dom.ts';
-import { compactKeyLabel, createChip, keyChip } from '../ui/chip.ts';
+import {
+  UNCERTAIN_KEY_LABEL,
+  compactKeyLabel,
+  createChip,
+  keyChip,
+  keyIsUncertain,
+} from '../ui/chip.ts';
 import { ICON_FIT_CLASH, ICON_FIT_GOOD, ICON_FIT_OK, ICON_UP_NEXT } from '../ui/icons.ts';
 import { getFilterState, syncNowPlayingFilter } from '../tracklist/filter.ts';
 
@@ -316,6 +322,10 @@ function renderKey(info, trackUri) {
     info.key,
     info.mode,
     info.tempo,
+    // What the "?" mark depends on: the second reading of the key, and the setting.
+    info.altKey,
+    info.altMode,
+    CONFIG.keyConfidence,
     CONFIG.key,
     CONFIG.camelot,
     CONFIG.chipStyle,
@@ -333,6 +343,10 @@ function renderKey(info, trackUri) {
   });
   if (!label) return;
 
+  const uncertain = Boolean(camelot) && keyIsUncertain(info);
+  const spoken = camelot
+    ? `${keyName(info.key, info.mode)} (${camelot})${uncertain ? `, ${UNCERTAIN_KEY_LABEL}` : ''}`
+    : '';
   const chip = createChip(CONFIG.camelot && camelot ? camelot : '', label, {
     interactive: Boolean(camelot),
     pressed: Boolean(getFilterState().matchNowPlaying),
@@ -341,9 +355,8 @@ function renderKey(info, trackUri) {
     source: info.source || info.keySource || 'audio-features',
     uri: trackUri,
     nowPlaying: true,
-    ariaLabel: camelot
-      ? `${keyName(info.key, info.mode)} (${camelot}) — click to match Now Playing`
-      : undefined,
+    uncertain,
+    ariaLabel: camelot ? `${spoken} — click to match Now Playing` : undefined,
   });
   if (trackUri !== animatedUri) {
     chip.classList.add('crate-animate');

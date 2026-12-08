@@ -141,7 +141,8 @@ export function exportCSV(tracks) {
       f.artist,
       f.writtenKey,
       f.camelot,
-      f.bpm !== null ? Math.round(f.bpm) : '',
+      // To the one decimal the tempo is stored with: 127.6 stays 127.6, 128 is written "128".
+      f.bpm !== null ? Math.round(f.bpm * 10) / 10 : '',
       f.energy !== null ? f.energy : '',
       f.uri,
     ];

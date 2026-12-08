@@ -17,6 +17,7 @@ import {
   migrateLegacyIdb,
   migrateLocalStorage,
   onCacheCleared,
+  roundTempo,
   setMemoryCacheLimit,
   setNegativeMiss,
   trackDb,
@@ -30,7 +31,12 @@ import {
   saveConfig,
 } from '../src/config.ts';
 import { el } from '../src/utils/dom.ts';
-import { getTrackInfoBatch, resetMetadataState } from '../src/spotify/metadata.ts';
+import {
+  PARTIAL_RETRY_MS,
+  getTrackInfoBatch,
+  isInfoComplete,
+  resetMetadataState,
+} from '../src/spotify/metadata.ts';
 
 /** Minimal in-memory IndexedDB fake for unit testing migration and error recovery. */
 function createFakeIndexedDB({ databases = {}, failOpensRemaining = 0 } = {}) {
@@ -130,7 +136,7 @@ function createFakeIndexedDB({ databases = {}, failOpensRemaining = 0 } = {}) {
   };
 }
 
-test('DjTrackInfo.fromQueries avoids NaN/null-as-zero coercion and sets schema v3 fields', () => {
+test('DjTrackInfo.fromQueries avoids NaN/null-as-zero coercion and sets the current schema fields', () => {
   const info = DjTrackInfo.fromQueries(
     {
       key: 9,
@@ -147,7 +153,7 @@ test('DjTrackInfo.fromQueries avoids NaN/null-as-zero coercion and sets schema v
 
   assert.equal(info.v, CACHE_SCHEMA_VERSION);
   assert.equal(info.source, 'audio-features');
-  assert.equal(info.tempo, 128);
+  assert.equal(info.tempo, 127.6, 'stored to one decimal, not rounded to a whole BPM');
   assert.equal(info.energy, 82);
   assert.equal(info.danceability, null);
   assert.equal(info.acousticness, null);
@@ -157,6 +163,75 @@ test('DjTrackInfo.fromQueries avoids NaN/null-as-zero coercion and sets schema v
   assert.equal(info.isrc, 'GBAYE0601498');
   assert.equal(info.duration_ms, 201000);
   assert.ok(Number.isFinite(info.fetchedAt));
+});
+
+test('a stored tempo keeps one decimal place and is never zero or NaN', () => {
+  assert.equal(roundTempo(127.6), 127.6);
+  assert.equal(roundTempo(127.64), 127.6);
+  assert.equal(roundTempo(127.65), 127.7);
+  assert.equal(roundTempo(128), 128);
+  assert.equal(roundTempo(127.96), 128);
+  assert.equal(roundTempo(0.04), null, 'rounds to nothing, so it is nothing');
+  for (const bad of [null, undefined, NaN, Infinity, -Infinity, 0, -120, '128']) {
+    assert.equal(roundTempo(bad), null, `roundTempo(${String(bad)})`);
+  }
+});
+
+test('a record cached under the previous schema is still shown until it has been resolved again', async (t) => {
+  const prevIdb = globalThis.indexedDB;
+  const prevFetch = globalThis.fetch;
+  const prevSpicetify = globalThis.Spicetify;
+  t.after(async () => {
+    resetMetadataState();
+    await clearAllCache();
+    idb.reset();
+    globalThis.indexedDB = prevIdb;
+    globalThis.fetch = prevFetch;
+    globalThis.Spicetify = prevSpicetify;
+  });
+
+  idb.reset();
+  resetMetadataState();
+  await clearAllCache();
+  t.mock.method(console, 'warn', () => {});
+
+  // Schema 5 keeps the second reading and a decimal tempo; this is what 1.0.3 left on disk.
+  assert.equal(CACHE_SCHEMA_VERSION, 5);
+  const old = {
+    v: 4,
+    source: 'audio-attributes-v2',
+    fetchedAt: Date.now(),
+    key: 9,
+    mode: 0,
+    tempo: 128,
+    keySource: 'attributes',
+    tempoSource: 'attributes',
+    energy: 80,
+  };
+  assert.equal(isInfoComplete(old), false, 'due to be resolved again');
+  assert.equal(isInfoComplete({ ...old, v: CACHE_SCHEMA_VERSION }), true);
+
+  const rows = new Map([['old1', { id: 'old1', val: old }]]);
+  globalThis.indexedDB = createFakeIndexedDB({
+    databases: {
+      [DB_NAME]: { tracks: { keyPath: 'id', rows }, meta: { keyPath: 'key', rows: new Map() } },
+    },
+  });
+  // No token, so the refetch fails before anything is sent or written.
+  globalThis.Spicetify = { Platform: {} };
+  globalThis.fetch = async () => {
+    throw new Error('offline');
+  };
+
+  // The refresh could not happen, and the row keeps what it had instead of going blank.
+  const [shown] = await getTrackInfoBatch(['old1']);
+  for (const field of ['key', 'mode', 'tempo', 'keySource', 'tempoSource', 'energy', 'source']) {
+    assert.equal(shown[field], old[field], field);
+  }
+  assert.equal(trackDb.old1, shown);
+  // It is marked as owing a retry, so the second reading is asked for again and not forgotten.
+  assert.equal(shown.partial, true);
+  assert.equal(isInfoComplete(shown, Date.now() + PARTIAL_RETRY_MS + 1), false);
 });
 
 test('negative-miss TTL expires cleanly after 24 hours', async () => {

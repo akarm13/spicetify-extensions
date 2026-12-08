@@ -24,6 +24,18 @@ const contents = TRACKS.map((track) => ({
     PlaylistAPI: {
       getContents: async () => ({ items: contents, totalLength: contents.length }),
     },
+    // Enough of a library for the set builder's "Suggest from" list to offer more than this page.
+    LibraryAPI: {
+      getTracks: async () => ({ items: contents, totalLength: contents.length }),
+    },
+    RootlistAPI: {
+      getContents: async () => ({
+        items: [
+          { uri: `spotify:playlist:${PLAYLIST.id}`, name: PLAYLIST.title },
+          { uri: 'spotify:playlist:warmup', name: 'Warm-up crate' },
+        ],
+      }),
+    },
     PlayerAPI: {},
   },
   Player: {

@@ -166,11 +166,17 @@ so it is paid once.
 
 ## Saying how sure we are
 
-The popover ends by naming the source and the error rate: `Key estimated from Spotify — about one
-track in six is misidentified.` That line is the most important sentence in the interface. A label
-this unreliable presented as a fact teaches the user to calibrate their trust against nothing; saying
-it once, quietly, at the point of detail, is cheaper than a confidence score and more honest than
-silence.
+The popover ends by saying how far to trust the key. Spotify has two analyses of a track and neither
+reports a confidence, so the one signal there is, is whether they agree: `Spotify's two analyses
+agree on this key · still an estimate`, or what the other one says and how far off that is (the
+relative key, a fifth away, or a different key altogether). That line is the most important sentence
+in the interface. A label this unreliable presented as a fact teaches the user to calibrate their
+trust against nothing; saying it quietly, at the point of detail, is more honest than silence, and
+saying it about this track is more use than a general error rate.
+
+In the row, only a real disagreement is marked, with a `?` after the key: one character, the badge's
+own ink, never colour alone. Agreement and near-misses are not marked, because a mark on most rows
+is a mark on none.
 
 ## Never claim a file landed
 
@@ -207,9 +213,10 @@ click.
 
 ## The set builder
 
-Right-click a track → build a set from it. Candidates are the rows currently on screen, deliberately:
-the point is to build a set out of the playlist you are looking at, not out of a library that would
-need its own browser.
+Right-click a track → build a set from it. Candidates are the list you are looking at by default,
+deliberately: the point is to build a set out of the playlist in front of you. **Suggest from** can
+widen that to Liked Songs or another playlist, but only when asked, and only on **Load**: reading a
+library costs a request for every hundred tracks, which is not something to spend on a guess.
 
 Ranking is key fit (60%), tempo (25%), energy (15%). Key dominates because a clashing key cannot be
 rescued by a good tempo match; the other two are tie-breakers. The tempo term measures distance
