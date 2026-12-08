@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "diaton-helper"
-version = "1.0.3"
+version = "1.1.0"
 description = "Lossless downloads for Diaton, the Spicetify extension: runs tiddl on your own machine."
 readme = { text = "See https://github.com/akarm13/spicetify-extensions/blob/main/crate/docs/HELPER.md", content-type = "text/plain" }
 license = "MIT"
