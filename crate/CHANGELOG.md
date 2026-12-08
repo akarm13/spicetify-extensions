@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.1.1
+
+### Layout and button fixes
+
+- Made the Now Playing key, BPM, and Next Up readout shrink progressively inside Spotify's left
+  player bar slot so the song title, artist, key badge, and Spotify's Add/Like button stay visible
+  without getting cut off on narrower windows.
+- Fixed Set Planner and Set Builder footer button wrapping, stacked the reorder confirmation and
+  conflict banners vertically so action buttons stay inside the drawer, and sized the Options
+  segmented buttons to fit their labels without ellipsis cutoff.
+- Added `-webkit-app-region: no-drag` to the drawer, key popover, and floating download pill so
+  Spotify Desktop's top window drag bar does not intercept clicks on the drawer close button.
+- Synced inline download progress and Cancel into the Set Builder footer so long download labels no
+  longer overflow the footer button.
+
+### Live Spotify playlist reorder fixes
+
+- Updated playlist edit-permission checks to read Spotify Desktop's `canEditItems` and collaborator
+  metadata fields so collaborative playlists are recognized as editable.
+- Preferred Spotify Desktop's native `PlaylistAPI.move` for in-place playlist reordering so changes
+  reflect immediately on screen, with a fallback to `CosmosAsync.put` (`/items`, then `/tracks` on 404) and `PlaylistAPI.resync`.
+
 ## v1.1.0
 
 ### How far to trust a key
