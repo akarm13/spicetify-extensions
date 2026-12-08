@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.1.2
+
+### Key accuracy and cache refresh
+
+- Fixed `AUDIO_ATTRIBUTES_V2` protobuf key decoding (`MODE_MINOR = 1`, `MODE_MAJOR = 2`, preferring
+  Spotify's Camelot code directly) so minor tracks are no longer shifted to their parallel major
+  (+3 steps on the Camelot wheel), eliminating false `key clash` warnings and incorrect `?`
+  uncertainty marks.
+- Bumped the local track cache schema to v6 so previously cached minor keys re-resolve cleanly once.
+
+### Virtualized tracklist scroll stability
+
+- Mounted `.crateCell` slots, stamped the cached `grid-template-columns` template, and rendered
+  cached track chips synchronously in a pre-paint microtask so scrolling through virtualized
+  playlists no longer shifts columns or wraps rows onto two lines.
+- Stopped `GridCoordinator`'s style observer from triggering full-table relayouts on unrelated
+  virtualizer style mutations and latched column measurements per tracklist so rows stay still
+  while scrolling.
+
+### Now Playing Next Up fixes
+
+- Skipped Spotify queue delimiters, `spotify:meta:*` items, and hidden entries when finding the
+  upcoming track, cleared Next Up when the next track has no key data, removed redundant DOM clears
+  in `renderMeta`, and added `overflow: hidden` to the Now Playing card wrapper.
+
 ## v1.1.1
 
 ### Layout and button fixes

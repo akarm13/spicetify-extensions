@@ -158,7 +158,7 @@ tagged `v<version>`), then rebuild or copy, and restart:
 
 ```sh
 cd spicetify-extensions
-git fetch --tags && git checkout v1.1.1   # the version Diaton asks for
+git fetch --tags && git checkout v1.1.2   # the version Diaton asks for
 
 # Docker (option A): rebuild, then start it again with the same `docker run` as before
 cd crate/bridge && docker build -t crate-bridge .
