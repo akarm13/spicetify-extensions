@@ -183,6 +183,7 @@ export function tokenCss() {
     --crate-popover-min-w: 232px;
     --crate-popover-max-w: 288px;
     --crate-drawer-width: 360px;
+    --crate-pill-bottom: 96px;
 
     /* Radius */
     --crate-r-sm: 4px;
@@ -203,6 +204,7 @@ export function tokenCss() {
     --crate-ease: cubic-bezier(0.3, 0, 0, 1);
 
     /* Layering */
+    --crate-z-pill: 2147482850;
     --crate-z-drawer: 2147482900;
     --crate-z-popover: 2147483000;
   }
