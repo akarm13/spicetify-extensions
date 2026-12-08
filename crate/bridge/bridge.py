@@ -60,7 +60,7 @@ if _THIS_DIR not in sys.path:
 import matcher  # noqa: E402
 import tidal_auth  # noqa: E402
 
-HELPER_VERSION = "1.1.2"
+HELPER_VERSION = "1.1.3"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 MUSIC_PY = os.environ.get("TIDDL_MUSIC_PY", os.environ.get("MUSIC_PY", "")).strip()

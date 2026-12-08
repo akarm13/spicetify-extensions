@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.3
+
+### Scroll smoothness and startup reliability
+
+- Preloaded persisted IndexedDB track metadata into memory at startup so previously seen tracks
+  render their key and BPM badges immediately as you scroll instead of waiting on a delayed
+  viewport batch pass.
+- Eliminated redundant inline style resets and grid relayout churn in `column.ts`, anchored
+  `.crateCell` directly before `.main-trackList-rowSectionEnd` (even when Mix-mode rows append
+  full-width transition bars), and synchronized header and row grids together without header-only
+  width jumps.
+- Prevented a same-version remote Marketplace bundle from tearing down and flashing an already
+  loaded local `diaton.js` install, and added the active Diaton version to the **Diaton settings**
+  modal title.
+
 ## v1.1.2
 
 ### Key accuracy and cache refresh
