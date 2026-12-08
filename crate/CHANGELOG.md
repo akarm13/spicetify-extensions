@@ -22,6 +22,17 @@
   where it is. Pinned and locked tracks keep their position through every re-order.
 - Once you have moved something, your order is left alone until you press **Re-order**. Queue, Save,
   Export and Copy all use the order on screen.
+- Three new arcs join Smooth, Warm-up → Peak, and Peak → Cooldown: Wave, Staircase, and Tempo ramp.
+  Each arc chip shows its curve shape, and the drawer header shows approximate runtime and BPM span.
+- A collapsed Options bar holds harmonic style (Classic, Dynamic, or Tempo-first), set length (All,
+  30m, 60m, or 90m), artist spacing (Off, No repeats, or Spread), and mood direction (Dark → Bright
+  or Bright → Dark, enabled when at least half of the tracks have mood data). Changing an option
+  while you have a hand-made order leaves that order alone until you press **Re-order**.
+- On editable playlists, **Reorder this playlist** applies the planned order in place after an
+  inline confirmation that notes any unanalyzed items moving to the end. Moves can be cancelled
+  mid-run, keep track `added_at` metadata intact, and store a local undo entry so **Undo reorder**
+  can restore the previous order (or save it as a backup playlist if the playlist was edited in the
+  meantime).
 
 ### Build a set from more than this page
 
@@ -35,6 +46,9 @@
 - The planner tries several starting tracks and keeps the best order, where it used to build from
   one and could get stuck. It is also faster: 1,000 tracks order in about a quarter of a second.
 - The same artist back to back counts slightly against a pairing, in the planner and the builder.
+- Diagonal Camelot moves now score the preferred harmonic direction ahead of the reverse direction,
+  and the Spread artist-spacing option separates repeated artists across a four-track window while
+  adapting automatically when one artist makes up a large share of the list.
 - A time-signature mismatch no longer overrides a good key and tempo match. Spotify's time
   signatures are unreliable, so on its own a mismatch now reads "check the meter" at the workable
   level, and makes a clash only when the key or tempo is also a poor fit.
@@ -56,6 +70,10 @@
   whatever is newest in the repository.
 - New `diaton-helper restart` restarts the helper after an update, and `diaton-helper status` says
   when the running helper is older than the installed one.
+- Multi-track downloads from the right-click menu and the set planner share one appendable queue
+  with a floating status pill showing `Downloading X of Y (Z left)` and a **Cancel** button. While
+  the set planner drawer is open, the same status moves into the drawer footer, and multi-track
+  runs suppress per-track queued and saved notifications in favour of one final summary.
 
 ## v1.0.3
 

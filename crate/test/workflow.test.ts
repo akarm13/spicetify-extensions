@@ -2,15 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 const { CONFIG, DEFAULTS } = await import('../src/config.ts');
-const { trackDb } = await import('../src/data/trackCache.ts');
+const { idb, trackDb } = await import('../src/data/trackCache.ts');
 const { ensureWritable, getFolderPermission, hasFileInFolder, writeIntoFolder } =
   await import('../src/download/folder.ts');
 const { buildTrackMetadata, chooseCandidate, deliver, describeAudio, downloadTracks } =
   await import('../src/download/menu.ts');
+const { disposeDownloadProgress, enqueueDownloadBatch, getDownloadProgress } =
+  await import('../src/download/progress.ts');
 const { closeDrawer, isDrawerOpen, openDrawer } = await import('../src/setbuilder/drawer.ts');
 const { createBuilderSession, formatPitchDelta, openSetBuilder, registerSetBuilderMenu } =
   await import('../src/setbuilder/builder.ts');
 const {
+  ARC_PRESETS,
   createPlannerSession,
   openSetPlanner,
   previewTrack,
@@ -1525,7 +1528,7 @@ test('setlist.ts: rows move by keyboard and by drag with focus on the moved row,
   // Opened from m1, so m1 is pinned as the start and says so.
   await openSetPlanner(['spotify:track:m1']);
   assert.deepEqual(shown(), ['m1', 'm2', 'm3', 'm4', 'm5']);
-  assert.match(status(), /5 tracks · every transition mixes/);
+  assert.match(status(), /5 tracks · ~\d+m · 125 BPM · every transition mixes/);
   assert.equal(roughSeams(), 0);
   assert.equal(byKey('start:spotify:track:m1').getAttribute('aria-pressed'), 'true');
   assert.match(rows()[0].getAttribute('aria-label'), /start of the set/);
@@ -2068,4 +2071,631 @@ test('builder.ts: with no playlist or library API the builder stays on this list
       .querySelectorAll('[data-crate-focus]')
       .some((n) => n.dataset.crateFocus === 'add:spotify:track:u2'),
   );
+});
+
+// --- 8. Wave 2: Options disclosure, manual-mode freeze, in-place reorder, download sync ---
+
+function createFakeIndexedDB({ databases = {}, failOpens = false } = {}) {
+  function makeReq(executor) {
+    const req = {
+      result: null,
+      error: null,
+      onsuccess: null,
+      onerror: null,
+      onupgradeneeded: null,
+    };
+    queueMicrotask(() => executor(req));
+    return req;
+  }
+  function wrapDb(name) {
+    const stores = databases[name];
+    return {
+      name,
+      objectStoreNames: {
+        contains: (storeName) => Object.prototype.hasOwnProperty.call(stores, storeName),
+      },
+      createObjectStore: (storeName, { keyPath }) => {
+        if (!stores[storeName]) stores[storeName] = { keyPath, rows: new Map() };
+        return stores[storeName];
+      },
+      transaction: (storeNames) => {
+        const tx = {
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          objectStore: (storeName) => {
+            const store = stores[storeName];
+            return {
+              get: (key) =>
+                makeReq((r) => {
+                  r.result = store.rows.get(key);
+                  r.onsuccess?.({ target: r });
+                }),
+              put: (val) => {
+                store.rows.set(val[store.keyPath], structuredClone(val));
+                return makeReq((r) => {
+                  r.result = val[store.keyPath];
+                  r.onsuccess?.({ target: r });
+                });
+              },
+              clear: () =>
+                makeReq((r) => {
+                  store.rows.clear();
+                  r.onsuccess?.({ target: r });
+                }),
+            };
+          },
+        };
+        queueMicrotask(() => tx.oncomplete?.({ target: tx }));
+        return tx;
+      },
+      close: () => {},
+    };
+  }
+  return {
+    open: (name) =>
+      makeReq((r) => {
+        if (failOpens) {
+          r.error = new Error('IDB unavailable');
+          r.onerror?.({ target: r });
+          return;
+        }
+        const existed = Object.prototype.hasOwnProperty.call(databases, name);
+        if (!existed) databases[name] = {};
+        const db = wrapDb(name);
+        r.result = db;
+        if (!existed) r.onupgradeneeded?.({ target: r });
+        r.onsuccess?.({ target: r });
+      }),
+  };
+}
+
+test('setlist.ts: Options disclosure, ARIA states, 6 arc SVG glyphs, <50% valence disable, and manual-mode freeze', async (t) => {
+  // 1. Session-level manual-mode freeze across all option changes.
+  const tracks = [];
+  for (let i = 0; i < 12; i += 1) {
+    tracks.push({
+      uri: `spotify:track:opt${i}`,
+      id: `opt${i}`,
+      title: `Track ${i}`,
+      artist: `Artist ${i % 3}`,
+      camelot: `${(i % 4) + 8}A`,
+      tempo: 120 + i,
+      energy: 25 + i * 6,
+      valence: i < 4 ? 40 + i * 10 : null, // 4/12 = 33% (<50%)
+      duration_ms: 360_000,
+    });
+  }
+
+  const session = createPlannerSession(tracks, { arc: 'smooth' });
+  assert.equal(session.getState().moodAvailable, false);
+  assert.equal(session.getState().ordered.length, 12);
+
+  // Move one track by hand to enter manual mode.
+  const firstFree = session.getState().ordered[0].uri;
+  session.move(firstFree, 5);
+  assert.equal(session.getState().manual, true);
+  const frozenUris = session.getState().ordered.map((x) => x.uri);
+
+  // Changing arc, harmonicStyle, targetMinutes, artistWindow, moodDirection must preserve manual order & count.
+  session.setArc('wave');
+  session.setHarmonicStyle('dynamic');
+  session.setTargetMinutes(30);
+  session.setArtistWindow(4);
+  session.setMoodDirection('dark-to-bright');
+  assert.equal(session.getState().manual, true);
+  assert.deepEqual(
+    session.getState().ordered.map((x) => x.uri),
+    frozenUris,
+  );
+  assert.equal(session.getState().ordered.length, 12);
+
+  // Calling reorder() exits manual mode and applies the subset + options.
+  const reordered = session.reorder();
+  assert.equal(reordered.manual, false);
+  assert.ok(reordered.ordered.length < 12, '30m subset should trim 12x 6-min tracks');
+
+  // 2. Drawer UI: 6 arc chips with inline SVG glyphs, Options disclosure ARIA states, summary pills, and <50% Mood disable.
+  const { document } = installGlobals(t, {
+    Spicetify: {
+      showNotification: () => {},
+      Platform: {
+        History: { location: { pathname: '/album/alb-options' } },
+        AlbumAPI: {
+          getAlbum: async () => ({
+            name: 'Test Album',
+            tracks: {
+              items: tracks.map((tr) => ({
+                uri: tr.uri,
+                name: tr.title,
+                artists: [{ name: tr.artist }],
+                duration_ms: tr.duration_ms,
+              })),
+            },
+          }),
+        },
+      },
+    },
+  });
+  t.after(() => {
+    closeDrawer();
+    for (const tr of tracks) delete trackDb[tr.id];
+  });
+  for (let i = 0; i < tracks.length; i += 1) {
+    trackDb[tracks[i].id] = {
+      v: 3,
+      source: 'audio-features',
+      key: (i % 4) + 5,
+      mode: 0,
+      tempo: tracks[i].tempo,
+      energy: tracks[i].energy,
+      valence: tracks[i].valence,
+      duration_ms: tracks[i].duration_ms,
+    };
+  }
+
+  const byKey = (key) =>
+    document.querySelectorAll('[data-crate-focus]').find((n) => n.dataset.crateFocus === key);
+
+  await openSetPlanner([]);
+  assert.equal(ARC_PRESETS.length, 6);
+  for (const preset of ARC_PRESETS) {
+    const pill = byKey(`arc:${preset.id}`);
+    assert.ok(pill, `missing arc pill ${preset.id}`);
+    const svgHtml = pill.querySelector('.crate-plan__arc-icon').innerHTML;
+    assert.match(svgHtml, /aria-hidden="true"/);
+    assert.match(svgHtml, /stroke="currentColor"/);
+    assert.match(svgHtml, /fill="none"/);
+  }
+
+  // Subtitle includes runtime (~XXm) and BPM span (120–131 BPM).
+  const subtitle = document.querySelector('.crate-picker__hint').textContent;
+  assert.match(subtitle, /~\d+m/);
+  assert.match(subtitle, /120–131 BPM/);
+
+  // Options disclosure starts collapsed with aria-expanded="false".
+  const toggle = byKey('options-toggle');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.getAttribute('aria-controls'), 'crate-plan-options');
+  assert.equal(document.querySelector('.crate-plan__options-panel').hidden, true);
+  assert.equal(toggle.querySelector('.crate-plan__options-summary'), null);
+
+  // Clicking Options expands panel.
+  toggle.click();
+  assert.equal(byKey('options-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(document.querySelector('.crate-plan__options-panel').hidden, false);
+
+  // Mood buttons are auto-disabled with explanatory note because valence coverage is 33% (<50%).
+  assert.equal(byKey('opt:mood:dark-to-bright').disabled, true);
+  assert.equal(byKey('opt:mood:bright-to-dark').disabled, true);
+  assert.match(document.querySelector('.crate-plan__option-note').textContent, /at least half/i);
+
+  // Selecting Dynamic, 60m, and Spread updates the collapsed summary pills.
+  byKey('opt:harmonic:dynamic').click();
+  byKey('opt:length:60').click();
+  byKey('opt:artist:4').click();
+  assert.equal(
+    byKey('options-toggle').querySelector('.crate-plan__options-summary').textContent,
+    'Dynamic · 60m · Spread',
+  );
+  assert.equal(byKey('opt:harmonic:dynamic').getAttribute('aria-pressed'), 'true');
+  assert.equal(byKey('opt:length:60').getAttribute('aria-pressed'), 'true');
+  assert.equal(byKey('opt:artist:4').getAttribute('aria-pressed'), 'true');
+
+  // Reorder this playlist is NOT shown on an album view (Gate 1: isPlaylist).
+  assert.equal(byKey('reorder-playlist'), undefined);
+});
+
+test('setlist.ts: all 9 Reorder this playlist gates, inline confirmation, cancellable progress, Undo, and conflict backup', async (t) => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
+  const notifications = [];
+  const createdPlaylists = [];
+  const addedToPlaylists = [];
+
+  const setupPlaylistTest = (
+    tCtx,
+    {
+      playlistId = 'pl-bawkaro',
+      playlistName = 'Bawkaro',
+      canEdit = true,
+      items,
+      totalLength,
+      failIdb = false,
+      putHandler,
+      databases = {},
+    },
+  ) => {
+    const fakeIdb = createFakeIndexedDB({ databases, failOpens: failIdb });
+    const prevIdb = globalThis.indexedDB;
+    globalThis.indexedDB = fakeIdb;
+    idb.reset();
+
+    const env = installGlobals(tCtx, {
+      Spicetify: {
+        showNotification: (msg, isError) => notifications.push({ msg, isError }),
+        CosmosAsync: {
+          put: putHandler || (async (_url, body) => ({ snapshot_id: `snap-${body.range_start}` })),
+        },
+        Platform: {
+          History: { location: { pathname: `/playlist/${playlistId}` } },
+          PlaylistAPI: {
+            getMetadata: async () => ({
+              name: playlistName,
+              isOwnedBySelf: canEdit,
+              collaborative: false,
+              canAdd: canEdit,
+              canRemove: canEdit,
+              snapshotId: 'snap-0',
+              totalLength: totalLength ?? items.length,
+            }),
+            getContents: async () => ({
+              totalLength: totalLength ?? items.length,
+              snapshotId: 'snap-0',
+              items,
+            }),
+            add: async (uri, uris) => addedToPlaylists.push({ uri, uris }),
+          },
+          RootlistAPI: {
+            createPlaylist: async (name) => {
+              createdPlaylists.push(name);
+              return 'spotify:playlist:backup-999';
+            },
+          },
+        },
+      },
+    });
+    tCtx.after(() => {
+      closeDrawer();
+      globalThis.indexedDB = prevIdb;
+      idb.reset();
+    });
+    return env;
+  };
+
+  const baseItems = [
+    { uid: 'u1', track: { uri: 'spotify:track:r1', name: 'One', artists: [{ name: 'A' }] } },
+    { uid: 'u2', track: { uri: 'spotify:track:r2', name: 'Two', artists: [{ name: 'B' }] } },
+    { uid: 'u3', track: { uri: 'spotify:track:r3', name: 'Three', artists: [{ name: 'C' }] } },
+    { uid: 'u4', track: { uri: 'spotify:track:r4', name: 'Four', artists: [{ name: 'D' }] } },
+    // 2 unanalyzed items (one episode, one unanalyzed track)
+    { uid: 'u5', track: { uri: 'spotify:episode:ep1', name: 'Intro Ep', artists: [] } },
+    { uid: 'u6', track: { uri: 'spotify:track:r_unanalysed', name: 'No Data', artists: [] } },
+  ];
+  trackDb.r1 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 120, energy: 20 };
+  trackDb.r2 = { v: 3, source: 'audio-features', key: 4, mode: 0, tempo: 124, energy: 80 };
+  trackDb.r3 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 121, energy: 40 };
+  trackDb.r4 = { v: 3, source: 'audio-features', key: 6, mode: 0, tempo: 150, energy: 95 };
+  t.after(() => {
+    delete trackDb.r1;
+    delete trackDb.r2;
+    delete trackDb.r3;
+    delete trackDb.r4;
+  });
+
+  // Gate 2: !canEdit disables button with permission tooltip.
+  {
+    const { document } = setupPlaylistTest(t, {
+      playlistId: 'pl-ro',
+      canEdit: false,
+      items: baseItems,
+    });
+    await openSetPlanner([]);
+    await settle();
+    const btn = document
+      .querySelectorAll('[data-crate-focus]')
+      .find((n) => n.dataset.crateFocus === 'reorder-playlist');
+    assert.ok(btn);
+    assert.equal(btn.disabled, true);
+    assert.match(btn.title, /permission/i);
+    closeDrawer();
+  }
+
+  // Gate 3: loadedCount !== totalLength disables button.
+  {
+    const { document } = setupPlaylistTest(t, {
+      playlistId: 'pl-partial',
+      items: baseItems,
+      totalLength: 20,
+    });
+    await openSetPlanner([]);
+    await settle();
+    const btn = document
+      .querySelectorAll('[data-crate-focus]')
+      .find((n) => n.dataset.crateFocus === 'reorder-playlist');
+    assert.equal(btn.disabled, true);
+    assert.match(btn.title, /full playlist/i);
+    closeDrawer();
+  }
+
+  // Gate 4: missing uid disables button.
+  {
+    const { document } = setupPlaylistTest(t, {
+      playlistId: 'pl-nouid',
+      items: baseItems.map((it, idx) => (idx === 0 ? { ...it, uid: '' } : it)),
+    });
+    await openSetPlanner([]);
+    await settle();
+    const btn = document
+      .querySelectorAll('[data-crate-focus]')
+      .find((n) => n.dataset.crateFocus === 'reorder-playlist');
+    assert.equal(btn.disabled, true);
+    assert.match(btn.title, /unique IDs/i);
+    closeDrawer();
+  }
+
+  // Gate 5: duplicate track URIs disables button.
+  {
+    const { document } = setupPlaylistTest(t, {
+      playlistId: 'pl-dups',
+      items: [
+        ...baseItems,
+        {
+          uid: 'u7',
+          track: { uri: 'spotify:track:r1', name: 'One Dup', artists: [{ name: 'A' }] },
+        },
+      ],
+    });
+    await openSetPlanner([]);
+    await settle();
+    const btn = document
+      .querySelectorAll('[data-crate-focus]')
+      .find((n) => n.dataset.crateFocus === 'reorder-playlist');
+    assert.equal(btn.disabled, true);
+    assert.match(btn.title, /duplicate/i);
+    closeDrawer();
+  }
+
+  // Gate 8: displaced moves > MAX_INPLACE_MOVES (250) disables button with max-moves tooltip.
+  {
+    const manyItems = [];
+    for (let i = 0; i < 260; i += 1) {
+      const id = `mv${i}`;
+      manyItems.push({
+        uid: `umv${i}`,
+        track: { uri: `spotify:track:${id}`, name: `Move ${i}`, artists: [{ name: `Art ${i}` }] },
+      });
+      // Descending tempo so Tempo ramp reverses the entire list (259 LIS moves > 250).
+      trackDb[id] = {
+        v: 3,
+        source: 'audio-features',
+        key: 9,
+        mode: 0,
+        tempo: 146 - i * 0.1,
+        energy: 50,
+      };
+    }
+    t.after(() => {
+      for (let i = 0; i < 260; i += 1) delete trackDb[`mv${i}`];
+    });
+    const { document } = setupPlaylistTest(t, {
+      playlistId: 'pl-huge',
+      items: manyItems,
+    });
+    await openSetPlanner([]);
+    await settle();
+    const tempoRamp = document
+      .querySelectorAll('[data-crate-focus]')
+      .find((n) => n.dataset.crateFocus === 'arc:tempo-ramp');
+    tempoRamp.click();
+    const btn = document
+      .querySelectorAll('[data-crate-focus]')
+      .find((n) => n.dataset.crateFocus === 'reorder-playlist');
+    assert.equal(btn.disabled, true);
+    assert.match(btn.title, /max 250/i);
+    closeDrawer();
+  }
+
+  // Gate 9: IndexedDB unavailable disables button.
+  {
+    const { document } = setupPlaylistTest(t, {
+      playlistId: 'pl-noidb',
+      items: baseItems,
+      failIdb: true,
+    });
+    await openSetPlanner([]);
+    await settle();
+    const btn = document
+      .querySelectorAll('[data-crate-focus]')
+      .find((n) => n.dataset.crateFocus === 'reorder-playlist');
+    assert.equal(btn.disabled, true);
+    assert.match(btn.title, /IndexedDB/i);
+    closeDrawer();
+  }
+
+  // Gates 6 & 7 + happy path: inline confirmation, cancellable progress, Undo, and conflict backup.
+  {
+    const sharedDatabases = {};
+    let liveItems = baseItems.slice();
+    let holdFirstMove = null;
+    const putCalls = [];
+
+    const { document } = setupPlaylistTest(t, {
+      playlistId: 'pl-bawkaro',
+      playlistName: 'Bawkaro',
+      items: liveItems,
+      databases: sharedDatabases,
+      putHandler: async (_url, body) => {
+        putCalls.push(body);
+        if (holdFirstMove) {
+          const wait = holdFirstMove;
+          holdFirstMove = null;
+          await wait;
+        }
+        // Apply Spotify pre-removal range move to liveItems so subsequent snapshots reflect it.
+        const moved = liveItems.splice(body.range_start, body.range_length);
+        const targetIdx =
+          body.insert_before > body.range_start
+            ? body.insert_before - body.range_length
+            : body.insert_before;
+        liveItems.splice(targetIdx, 0, ...moved);
+        return { snapshot_id: `snap-${putCalls.length}` };
+      },
+    });
+    // Override getContents to always return current liveItems.
+    Spicetify.Platform.PlaylistAPI.getContents = async () => ({
+      totalLength: liveItems.length,
+      snapshotId: `snap-${putCalls.length}`,
+      items: liveItems.slice(),
+    });
+    Spicetify.Platform.PlaylistAPI.getMetadata = async () => ({
+      name: 'Bawkaro',
+      isOwnedBySelf: true,
+      collaborative: false,
+      canAdd: true,
+      canRemove: true,
+      snapshotId: `snap-${putCalls.length}`,
+      totalLength: liveItems.length,
+    });
+
+    const byKey = (key) =>
+      document.querySelectorAll('[data-crate-focus]').find((n) => n.dataset.crateFocus === key);
+
+    await openSetPlanner([]);
+    await settle();
+
+    // All 9 gates hold -> enabled!
+    assert.equal(byKey('reorder-playlist').disabled, false);
+
+    // Gate 6: Set length != All disables Reorder this playlist.
+    byKey('options-toggle').click();
+    byKey('opt:length:30').click();
+    assert.equal(byKey('reorder-playlist').disabled, true);
+    assert.match(byKey('reorder-playlist').title, /Set length must be All/i);
+    byKey('opt:length:all').click();
+    assert.equal(byKey('reorder-playlist').disabled, false);
+
+    // Gate 7: Exclude outliers disables Reorder this playlist.
+    byKey('outliers').click();
+    assert.equal(byKey('reorder-playlist').disabled, true);
+    assert.match(byKey('reorder-playlist').title, /Exclude outliers/i);
+    byKey('outliers').click();
+    assert.equal(byKey('reorder-playlist').disabled, false);
+
+    // Clicking Reorder this playlist opens inline confirmation disclosing trailing unanalyzed items.
+    byKey('reorder-playlist').click();
+    const confirmBar = document.querySelector('.crate-plan__reorder-bar');
+    assert.ok(confirmBar);
+    assert.match(
+      confirmBar.textContent,
+      /Reorder 4 tracks in "Bawkaro"\? 2 unanalyzed items move to the end\./,
+    );
+
+    // Confirming shows cancellable progress while move is in flight, then completes with Undo banner.
+    let releaseMove;
+    holdFirstMove = new Promise((r) => {
+      releaseMove = r;
+    });
+    byKey('reorder-confirm').click();
+    await settle();
+    assert.match(document.querySelector('.crate-plan__reorder-bar').textContent, /Reordering…/);
+    assert.ok(byKey('reorder-abort'), 'Cancel button should be visible during reorder progress');
+    releaseMove();
+    await settle();
+    await settle();
+
+    assert.ok(putCalls.length >= 1, 'at least one range move should execute');
+    assert.ok(byKey('reorder-undo'), 'Undo reorder button should appear after completion');
+
+    // External edit changes playlist membership -> Undo detects conflict and offers backup playlist.
+    liveItems.push({
+      uid: 'u-ext',
+      track: { uri: 'spotify:track:ext1', name: 'External', artists: [{ name: 'E' }] },
+    });
+    byKey('reorder-undo').click();
+    await settle();
+    await settle();
+    assert.ok(
+      byKey('reorder-backup'),
+      'Save original as backup playlist should appear on undo conflict',
+    );
+    byKey('reorder-backup').click();
+    await settle();
+    assert.equal(createdPlaylists[0], 'Bawkaro (Backup)');
+    assert.equal(addedToPlaylists[0].uris.length, 6);
+    closeDrawer();
+
+    // Reopening playlist with latest 'applied' journal entry surfaces Undo reorder automatically.
+    await openSetPlanner([]);
+    await settle();
+    assert.ok(byKey('reorder-undo'), 'reopening playlist should show Undo reorder banner');
+    closeDrawer();
+  }
+});
+
+test('setlist.ts: drawer-open download progress syncs footer status, hides pill, and supports Cancel', async (t) => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+  const { document } = installGlobals(t, {
+    Spicetify: {
+      showNotification: () => {},
+      Platform: {
+        History: { location: { pathname: '/album/alb-dl' } },
+        AlbumAPI: {
+          getAlbum: async () => ({
+            name: 'DL Album',
+            tracks: {
+              items: [
+                { uri: 'spotify:track:d1', name: 'One', artists: [{ name: 'A' }] },
+                { uri: 'spotify:track:d2', name: 'Two', artists: [{ name: 'B' }] },
+              ],
+            },
+          }),
+        },
+      },
+    },
+  });
+  t.after(() => {
+    closeDrawer();
+    disposeDownloadProgress();
+    delete trackDb.d1;
+    delete trackDb.d2;
+  });
+  trackDb.d1 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 124, energy: 50 };
+  trackDb.d2 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 125, energy: 55 };
+
+  let releaseRunner;
+  const batchPromise = enqueueDownloadBatch(
+    [
+      { uri: 'spotify:track:d1', metadata: { title: 'One', artist: 'A' } },
+      { uri: 'spotify:track:d2', metadata: { title: 'Two', artist: 'B' } },
+    ],
+    {
+      runner: async (_item, { signal, setStage }) => {
+        setStage('Downloading');
+        return new Promise((resolve) => {
+          signal.addEventListener('abort', () => resolve('cancelled'), { once: true });
+          releaseRunner = () => resolve('saved');
+        });
+      },
+    },
+  );
+  await settle();
+
+  // While drawer is closed, floating pill is visible.
+  const pill = document.querySelector('.crate-dl-pill');
+  assert.ok(pill);
+  assert.equal(pill.hidden, false);
+  assert.equal(getDownloadProgress().drawerOpen, false);
+
+  // Opening Set Planner sets drawerOpen=true, hides floating pill, and renders footer progress + Cancel.
+  await openSetPlanner([]);
+  assert.equal(getDownloadProgress().drawerOpen, true);
+  assert.equal(pill.hidden, true);
+  const footerStatus = document.querySelector('.crate-plan__dl-status');
+  assert.ok(footerStatus);
+  assert.match(footerStatus.textContent, /Downloading 1 of 2 \(2 left\)/);
+
+  // Clicking Cancel in the footer cancels active downloads.
+  const cancelBtn = document
+    .querySelectorAll('[data-crate-focus]')
+    .find((n) => n.dataset.crateFocus === 'download-cancel');
+  assert.ok(cancelBtn);
+  cancelBtn.click();
+  const result = await batchPromise;
+  assert.equal(result.cancelled, 2);
+  assert.equal(getDownloadProgress().active, false);
+
+  // Closing drawer restores drawerOpen=false.
+  closeDrawer();
+  assert.equal(getDownloadProgress().drawerOpen, false);
+  void releaseRunner;
 });

@@ -13,27 +13,133 @@
  */
 
 import { isBridgeConfigured } from '../config.ts';
-import { trackDb } from '../data/trackCache.ts';
+import { idb, trackDb } from '../data/trackCache.ts';
 import { downloadTracks } from '../download/menu.ts';
+import {
+  cancelActiveDownloads,
+  getDownloadProgress,
+  setDownloadDrawerOpen,
+  subscribeDownloadProgress,
+} from '../download/progress.ts';
 import { formatBpm } from '../music/format.ts';
 import { transitionWord } from '../music/mixing.ts';
 import { tempoReadings } from '../music/theory.ts';
-import { loadContextTracks } from '../spotify/contextTracks.ts';
+import { downloadedFilesByTrack } from '../spotify/bridge.ts';
+import { loadContextTracks, loadPlaylistRawSnapshot } from '../spotify/contextTracks.ts';
 import { getTrackInfoBatch } from '../spotify/metadata.ts';
+import {
+  buildTargetUids,
+  checkReorderEligibility,
+  computeMinimalMoves,
+  getLatestReorderEntry,
+  reorderPlaylistInPlace,
+  undoPlaylistReorder,
+} from '../spotify/playlistReorder.ts';
 import { keyChip } from '../ui/chip.ts';
 import { el } from '../utils/dom.ts';
 import { openDrawer } from './drawer.ts';
 import { countLinked, exportCSV, exportM3U8, exportRekordboxXML } from './export.ts';
-import { downloadedFilesByTrack } from '../spotify/bridge.ts';
-import { fixedSlots, orderSet, scoreSeams, toCandidate } from './sequencer.ts';
+import {
+  estimateSetDurationMs,
+  fixedSlots,
+  orderSet,
+  scoreSeams,
+  selectAndOrderSubset,
+  toCandidate,
+} from './sequencer.ts';
 
 const MAX_ROWS = 250;
 
+const arcSvg = (path) =>
+  `<svg viewBox="0 0 18 12" width="16" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+
 export const ARC_PRESETS = [
-  { id: 'smooth', label: 'Smooth' },
-  { id: 'warmup-peak', label: 'Warm-up → Peak' },
-  { id: 'peak-cooldown', label: 'Peak → Cooldown' },
+  { id: 'smooth', label: 'Smooth', icon: arcSvg('M1 6 Q5 4 9 6 T17 6') },
+  { id: 'warmup-peak', label: 'Warm-up → Peak', icon: arcSvg('M1 10 C6 10 10 4 17 2') },
+  { id: 'peak-cooldown', label: 'Peak → Cooldown', icon: arcSvg('M1 2 C8 2 12 8 17 10') },
+  { id: 'wave', label: 'Wave', icon: arcSvg('M1 7.5 L6 3 L10 8.5 L14 2 L17 6') },
+  { id: 'staircase', label: 'Staircase', icon: arcSvg('M1 10 H5 V7.5 H9 V5 H13 V2.5 H17') },
+  { id: 'tempo-ramp', label: 'Tempo ramp', icon: arcSvg('M1 10 L17 2') },
 ];
+
+export const HARMONIC_STYLE_OPTIONS = [
+  { id: 'classic', label: 'Classic' },
+  { id: 'dynamic', label: 'Dynamic' },
+  { id: 'tempo-first', label: 'Tempo-first' },
+];
+
+export const SET_LENGTH_OPTIONS = [
+  { id: 'all', value: null, label: 'All' },
+  { id: '30', value: 30, label: '30m' },
+  { id: '60', value: 60, label: '60m' },
+  { id: '90', value: 90, label: '90m' },
+];
+
+export const ARTIST_WINDOW_OPTIONS = [
+  { id: '0', value: 0, label: 'Off' },
+  { id: '1', value: 1, label: 'No repeats' },
+  { id: '4', value: 4, label: 'Spread' },
+];
+
+export const MOOD_DIRECTION_OPTIONS = [
+  { id: 'off', label: 'Off' },
+  { id: 'dark-to-bright', label: 'Dark → Bright' },
+  { id: 'bright-to-dark', label: 'Bright → Dark' },
+];
+
+function normalizeHarmonicStyle(value) {
+  return HARMONIC_STYLE_OPTIONS.some((o) => o.id === value) ? value : 'classic';
+}
+
+function normalizeTargetMinutes(value) {
+  if (value === null || value === undefined || value === 'all' || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function normalizeArtistWindow(value) {
+  const num = Number(value);
+  return num === 0 || num === 1 || num === 4 ? num : 1;
+}
+
+function normalizeMoodDirection(value) {
+  return MOOD_DIRECTION_OPTIONS.some((o) => o.id === value) ? value : 'off';
+}
+
+function formatApproxRuntime(ordered) {
+  if (!Array.isArray(ordered) || ordered.length === 0) return '';
+  const minutes = Math.max(1, Math.round(estimateSetDurationMs(ordered) / 60_000));
+  return `~${minutes}m`;
+}
+
+function formatBpmSpan(ordered) {
+  if (!Array.isArray(ordered) || ordered.length === 0) return '';
+  let min = Infinity;
+  let max = -Infinity;
+  for (const track of ordered) {
+    const bpm = Number(track?.tempo);
+    if (!Number.isFinite(bpm) || bpm <= 0) continue;
+    if (bpm < min) min = bpm;
+    if (bpm > max) max = bpm;
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return '';
+  const lo = Math.round(min);
+  const hi = Math.round(max);
+  return lo === hi ? `${lo} BPM` : `${lo}–${hi} BPM`;
+}
+
+function activeOptionSummary(state) {
+  const parts = [];
+  if (state.harmonicStyle === 'dynamic') parts.push('Dynamic');
+  else if (state.harmonicStyle === 'tempo-first') parts.push('Tempo-first');
+  if (state.targetMinutes != null) parts.push(`${state.targetMinutes}m`);
+  if (state.artistWindow === 0) parts.push('Artist off');
+  else if (state.artistWindow === 4) parts.push('Spread');
+  if (state.moodAvailable && state.moodDirection === 'dark-to-bright') parts.push('Dark → Bright');
+  else if (state.moodAvailable && state.moodDirection === 'bright-to-dark')
+    parts.push('Bright → Dark');
+  return parts.join(' · ');
+}
 
 function notify(message, isError: any = false) {
   if (typeof Spicetify !== 'undefined' && Spicetify?.showNotification) {
@@ -238,9 +344,23 @@ export function setlistText(order) {
  * first or last, through hand moves and through every re-sequencing; they are never excluded as
  * outliers either, since the user placed them on purpose.
  */
-export function createPlannerSession(candidates, { startUri = null, arc = 'smooth' }: any = {}) {
+export function createPlannerSession(
+  candidates,
+  {
+    startUri = null,
+    arc = 'smooth',
+    harmonicStyle = 'classic',
+    targetMinutes = null,
+    artistWindow = 1,
+    moodDirection = 'off',
+  }: any = {},
+) {
   const pool = Array.isArray(candidates) ? candidates.slice() : [];
   let currentArc = ARC_PRESETS.some((p) => p.id === arc) ? arc : 'smooth';
+  let currentHarmonicStyle = normalizeHarmonicStyle(harmonicStyle);
+  let currentTargetMinutes = normalizeTargetMinutes(targetMinutes);
+  let currentArtistWindow = normalizeArtistWindow(artistWindow);
+  let currentMoodDirection = normalizeMoodDirection(moodDirection);
   let excludeOutliers = false;
   let excludedUris = new Set();
   let pinnedStart = startUri && pool.some((t) => t.uri === startUri) ? startUri : null;
@@ -248,7 +368,15 @@ export function createPlannerSession(candidates, { startUri = null, arc = 'smoot
   const locked = new Set();
   let manual = false;
   let order = [];
+  let subsetExcludedCount = 0;
+  let overBudgetFloor = false;
   let state;
+
+  const valenceCount = pool.filter(
+    (t) => typeof t?.valence === 'number' && Number.isFinite(t.valence),
+  ).length;
+  const valenceCoverage = pool.length > 0 ? valenceCount / pool.length : 0;
+  const moodAvailable = pool.length > 0 && valenceCoverage >= 0.5;
 
   const activeTracks = () =>
     excludeOutliers ? pool.filter((t) => !excludedUris.has(t.uri)) : pool;
@@ -262,9 +390,28 @@ export function createPlannerSession(candidates, { startUri = null, arc = 'smoot
       .filter((entry) => locked.has(entry.uri)),
   });
 
-  /** Sequence the unheld tracks afresh under the current arc. */
+  /** Sequence the unheld tracks afresh under the current arc and options. */
   const sequence = () => {
-    order = orderSet(activeTracks(), { arc: currentArc, constraints: constraints() });
+    const seqOpts = {
+      arc: currentArc,
+      harmonicStyle: currentHarmonicStyle,
+      artistWindow: currentArtistWindow,
+      moodDirection: moodAvailable ? currentMoodDirection : 'off',
+      constraints: constraints(),
+    };
+    if (currentTargetMinutes != null) {
+      const result = selectAndOrderSubset(activeTracks(), {
+        ...seqOpts,
+        targetMinutes: currentTargetMinutes,
+      });
+      order = result.order;
+      subsetExcludedCount = result.excluded.length;
+      overBudgetFloor = Boolean(result.overBudgetFloor);
+    } else {
+      order = orderSet(activeTracks(), seqOpts);
+      subsetExcludedCount = 0;
+      overBudgetFloor = false;
+    }
     manual = false;
   };
 
@@ -296,6 +443,15 @@ export function createPlannerSession(candidates, { startUri = null, arc = 'smoot
       ordered: order,
       analysis,
       arc: currentArc,
+      harmonicStyle: currentHarmonicStyle,
+      targetMinutes: currentTargetMinutes,
+      artistWindow: currentArtistWindow,
+      moodDirection: currentMoodDirection,
+      moodAvailable,
+      valenceCoverage,
+      subsetExcludedCount,
+      overBudgetFloor,
+      estimatedDurationMs: estimateSetDurationMs(order),
       excludeOutliers,
       excludedCount: excludeOutliers ? excludedUris.size : 0,
       excludableUris,
@@ -372,7 +528,35 @@ export function createPlannerSession(candidates, { startUri = null, arc = 'smoot
       if (!manual) sequence();
       return snapshot();
     },
-    /** Sequence again under the selected arc, around locked and pinned tracks. Ends manual order. */
+    /** Select a harmonic weighting preset. Preserves manual order until `reorder()`. */
+    setHarmonicStyle(nextStyle) {
+      if (!HARMONIC_STYLE_OPTIONS.some((o) => o.id === nextStyle)) return state;
+      currentHarmonicStyle = nextStyle;
+      if (!manual) sequence();
+      return snapshot();
+    },
+    /** Set target set length in minutes (or null for all tracks). Preserves manual order until `reorder()`. */
+    setTargetMinutes(nextMinutes) {
+      currentTargetMinutes = normalizeTargetMinutes(nextMinutes);
+      if (!manual) sequence();
+      return snapshot();
+    },
+    /** Set artist spacing window (0, 1, or 4). Preserves manual order until `reorder()`. */
+    setArtistWindow(nextWindow) {
+      const parsed = Number(nextWindow);
+      if (parsed !== 0 && parsed !== 1 && parsed !== 4) return state;
+      currentArtistWindow = parsed;
+      if (!manual) sequence();
+      return snapshot();
+    },
+    /** Set mood direction ('off', 'dark-to-bright', 'bright-to-dark'). Preserves manual order until `reorder()`. */
+    setMoodDirection(nextMood) {
+      if (!MOOD_DIRECTION_OPTIONS.some((o) => o.id === nextMood)) return state;
+      currentMoodDirection = nextMood;
+      if (!manual) sequence();
+      return snapshot();
+    },
+    /** Sequence again under the selected arc and options, around locked and pinned tracks. Ends manual order. */
     reorder() {
       sequence();
       return snapshot();
@@ -729,10 +913,34 @@ export async function openSetPlanner(uris) {
   const startUri = selected.length === 1 ? selected[0] : null;
   const isSelectionMode = selected.length > 1;
 
+  const pathname = (globalThis as any).Spicetify?.Platform?.History?.location?.pathname || '';
+  const [, pathKind, pathId] = pathname.split('/');
+  const isPlaylistView = !isSelectionMode && pathKind === 'playlist' && Boolean(pathId);
+  const playlistUri = isPlaylistView ? `spotify:playlist:${pathId}` : null;
+
+  let unsubscribeDownload = null;
+  let reorderAbortController: AbortController | null = null;
+  let renderFn: (() => void) | null = null;
+  let dlProgress = getDownloadProgress();
+
   const drawer = openDrawer({
     title: 'Order as a set',
     subtitle: isSelectionMode ? `${selected.length} selected tracks` : 'Reading the list…',
     body: el('p', 'crate-drawer__empty', 'Reading track list…'),
+    onClose: () => {
+      if (reorderAbortController && !reorderAbortController.signal.aborted) {
+        reorderAbortController.abort(new DOMException('Drawer closed', 'AbortError'));
+      }
+      unsubscribeDownload?.();
+      unsubscribeDownload = null;
+      setDownloadDrawerOpen(false);
+    },
+  });
+
+  setDownloadDrawerOpen(true);
+  unsubscribeDownload = subscribeDownloadProgress((snapshot) => {
+    dlProgress = snapshot;
+    if (!drawer.signal.aborted && renderFn) renderFn();
   });
 
   let tracks;
@@ -768,27 +976,40 @@ export async function openSetPlanner(uris) {
   }
 
   const session = createPlannerSession(candidates, { startUri });
-  let downloadStatus = '';
+  let optionsOpen = false;
   let downloading = false;
-  let activeDlBtn = null;
   // What the last edit did, for the status line; shown by the next render and then dropped.
   let announcement = '';
   let dragJustEnded = false;
 
+  // In-place playlist reorder state (single-playlist view only).
+  let reorderMetaLoading = isPlaylistView;
+  let rawSnapshot: any = null;
+  let latestReorderEntry: any = null;
+  let idbAvailable = false;
+  let confirmingReorder = false;
+  let reorderRunning = false;
+  let reorderActionLabel = 'Reordering';
+  let reorderProgress = { done: 0, total: 0 };
+  let conflictBackupUris: string[] | null = null;
+
   const render = () => {
-    activeDlBtn = null;
     const state = session.getState();
     const { ordered, analysis, arc, excludeOutliers, excludedCount, manual } = state;
     const roughCount = analysis.roughIndices.length;
     const arcLabel = ARC_PRESETS.find((p) => p.id === arc)?.label || 'Smooth';
     // A set ordered by hand is not the arc's order, so it is not saved under the arc's name.
     const setName = `Diaton Set (${manual ? 'Custom' : arcLabel})`;
+    const runtimeLabel = formatApproxRuntime(ordered);
+    const bpmSpanLabel = formatBpmSpan(ordered);
 
     // The subtitle is the drawer's live status line, so what a move or a lock just did is said
     // there, once, after the counts it changed.
     drawer.setSubtitle(
       [
         `${ordered.length} tracks`,
+        runtimeLabel,
+        bpmSpanLabel,
         leftOut.length > 0 ? `${leftOut.length} left out` : '',
         roughCount === 0
           ? 'every transition mixes'
@@ -806,18 +1027,20 @@ export async function openSetPlanner(uris) {
     // Say which tracks are missing from the set, and why, before anything is saved or exported.
     if (leftOut.length > 0) bodyFrag.appendChild(leftOutNotice(leftOut));
 
-    // Arc preset selector.
+    // Arc preset selector + collapsed Options disclosure.
     const arcSection = el('div', 'crate-drawer__section');
     const pills = el('div', 'crate-drawer__pills');
     for (const preset of ARC_PRESETS) {
       const pill = el(
         'button',
         `crate-drawer__pill${preset.id === arc ? ' crate-drawer__pill--active' : ''}`,
-        preset.label,
       );
       pill.type = 'button';
       pill.dataset.crateFocus = `arc:${preset.id}`;
       pill.setAttribute('aria-pressed', String(preset.id === arc));
+      const glyph = el('span', 'crate-plan__arc-icon');
+      glyph.innerHTML = preset.icon;
+      pill.append(glyph, el('span', '', preset.label));
       pill.addEventListener('click', () => {
         session.setArc(preset.id);
         render();
@@ -825,6 +1048,109 @@ export async function openSetPlanner(uris) {
       pills.appendChild(pill);
     }
     arcSection.appendChild(pills);
+
+    const optionsSummary = activeOptionSummary(state);
+    const optionsToggle = el('button', 'crate-plan__options-toggle');
+    optionsToggle.type = 'button';
+    optionsToggle.dataset.crateFocus = 'options-toggle';
+    optionsToggle.setAttribute('aria-expanded', String(optionsOpen));
+    optionsToggle.setAttribute('aria-controls', 'crate-plan-options');
+    const optionsLeft = el('span', 'crate-plan__options-left');
+    optionsLeft.appendChild(el('span', 'crate-plan__options-title', 'Options'));
+    if (optionsSummary) {
+      optionsLeft.appendChild(el('span', 'crate-plan__options-summary', optionsSummary));
+    }
+    const optionsChevron = el('span', 'crate-plan__options-chevron', optionsOpen ? '▴' : '▾');
+    optionsChevron.setAttribute('aria-hidden', 'true');
+    optionsToggle.append(optionsLeft, optionsChevron);
+    optionsToggle.addEventListener('click', () => {
+      optionsOpen = !optionsOpen;
+      render();
+    });
+    arcSection.appendChild(optionsToggle);
+
+    const optionsPanel = el('div', 'crate-plan__options-panel');
+    optionsPanel.id = 'crate-plan-options';
+    optionsPanel.hidden = !optionsOpen;
+
+    const addOptionGroup = (
+      groupKey,
+      labelText,
+      items,
+      isSelected,
+      onSelect,
+      { disabled = false, note = '' }: any = {},
+    ) => {
+      const group = el('div', 'crate-plan__option-group');
+      group.appendChild(el('span', 'crate-plan__option-label', labelText));
+      const seg = el('div', 'crate-plan__segmented');
+      seg.setAttribute('role', 'group');
+      seg.setAttribute('aria-label', labelText);
+      for (const item of items) {
+        const selectedOpt = isSelected(item);
+        const btn = el(
+          'button',
+          `crate-plan__seg-btn${selectedOpt ? ' crate-plan__seg-btn--active' : ''}`,
+          item.label,
+        );
+        btn.type = 'button';
+        btn.dataset.crateFocus = `opt:${groupKey}:${item.id}`;
+        btn.setAttribute('aria-pressed', String(selectedOpt));
+        btn.disabled = disabled;
+        btn.addEventListener('click', () => {
+          if (btn.disabled) return;
+          onSelect(item);
+          render();
+        });
+        seg.appendChild(btn);
+      }
+      group.appendChild(seg);
+      if (note) {
+        group.appendChild(el('p', 'crate-plan__option-note', note));
+      }
+      optionsPanel.appendChild(group);
+    };
+
+    addOptionGroup(
+      'harmonic',
+      'Harmonic style',
+      HARMONIC_STYLE_OPTIONS,
+      (item) => item.id === state.harmonicStyle,
+      (item) => session.setHarmonicStyle(item.id),
+    );
+    addOptionGroup(
+      'length',
+      'Set length',
+      SET_LENGTH_OPTIONS,
+      (item) => item.value === state.targetMinutes,
+      (item) => session.setTargetMinutes(item.value),
+      {
+        note: state.overBudgetFloor
+          ? 'Pinned and locked tracks already exceed the target length.'
+          : '',
+      },
+    );
+    addOptionGroup(
+      'artist',
+      'Artist spacing',
+      ARTIST_WINDOW_OPTIONS,
+      (item) => item.value === state.artistWindow,
+      (item) => session.setArtistWindow(item.value),
+    );
+    addOptionGroup(
+      'mood',
+      'Mood',
+      MOOD_DIRECTION_OPTIONS,
+      (item) => item.id === (state.moodAvailable ? state.moodDirection : 'off'),
+      (item) => session.setMoodDirection(item.id),
+      {
+        disabled: !state.moodAvailable,
+        note: state.moodAvailable
+          ? ''
+          : 'Mood needs valence data on at least half of these tracks.',
+      },
+    );
+    arcSection.appendChild(optionsPanel);
 
     // Once a track has been moved by hand the arc no longer reorders on its own: say so, and offer
     // the one action that does.
@@ -1055,8 +1381,283 @@ export async function openSetPlanner(uris) {
     bodyFrag.appendChild(list);
     drawer.setBody(bodyFrag);
 
-    // Footer actions (non-destructive outputs).
-    const footFrag = el('div');
+    // Evaluate 9 in-place reorder gates on single-playlist views.
+    let plannedTarget = null;
+    let plannedMoves = [];
+    if (
+      isPlaylistView &&
+      rawSnapshot &&
+      !rawSnapshot.renderedOnly &&
+      rawSnapshot.loadedCount === rawSnapshot.totalLength &&
+      Array.isArray(rawSnapshot.items) &&
+      rawSnapshot.items.every((item) => Boolean(item?.uid)) &&
+      !rawSnapshot.hasDuplicateTrackUris
+    ) {
+      plannedTarget = buildTargetUids(
+        rawSnapshot.items,
+        ordered.map((t) => t.uri),
+      );
+      if (plannedTarget.targetUids.length === rawSnapshot.items.length) {
+        try {
+          plannedMoves = computeMinimalMoves(
+            rawSnapshot.items.map((item) => item.uid),
+            plannedTarget.targetUids,
+          );
+        } catch {
+          plannedMoves = [];
+        }
+      }
+    }
+
+    const reorderEligibility = isPlaylistView
+      ? reorderMetaLoading
+        ? { ok: false, reason: 'Checking playlist edit permissions…' }
+        : checkReorderEligibility({
+            isPlaylist: isPlaylistView,
+            snapshot: rawSnapshot,
+            setLength: state.targetMinutes == null ? 'all' : `${state.targetMinutes}m`,
+            excludeOutliers: state.excludeOutliers,
+            moveCount: plannedMoves.length,
+            idbAvailable,
+          })
+      : { ok: false, reason: 'Only available on a single playlist view' };
+
+    if (!reorderEligibility.ok) confirmingReorder = false;
+
+    const playlistTitle = rawSnapshot?.name || 'this playlist';
+
+    // Footer actions: Queue (primary), Save as new playlist (secondary), optional in-place reorder,
+    // download progress sync, and exports.
+    const footFrag = el('div', 'crate-plan__foot');
+
+    if (dlProgress?.active) {
+      const dlBar = el('div', 'crate-plan__dl-status');
+      dlBar.setAttribute('role', 'status');
+      dlBar.setAttribute('aria-live', 'polite');
+      const dlBody = el('div', 'crate-plan__dl-body');
+      const currentIndex = Math.min(dlProgress.done + 1, Math.max(1, dlProgress.total));
+      dlBody.appendChild(
+        el(
+          'span',
+          'crate-plan__dl-counts',
+          `Downloading ${currentIndex} of ${dlProgress.total} (${dlProgress.remaining} left)`,
+        ),
+      );
+      dlBody.appendChild(
+        el(
+          'span',
+          'crate-plan__dl-detail',
+          dlProgress.currentTitle
+            ? `${dlProgress.stage} · ${dlProgress.currentTitle}`
+            : dlProgress.stage,
+        ),
+      );
+      const cancelDlBtn = el('button', 'crate-btn crate-btn--ghost crate-btn--small', 'Cancel');
+      cancelDlBtn.type = 'button';
+      cancelDlBtn.dataset.crateFocus = 'download-cancel';
+      cancelDlBtn.addEventListener('click', () => {
+        cancelActiveDownloads();
+      });
+      dlBar.append(dlBody, cancelDlBtn);
+      footFrag.appendChild(dlBar);
+    }
+
+    if (isPlaylistView) {
+      if (reorderRunning) {
+        const bar = el('div', 'crate-plan__reorder-bar');
+        bar.setAttribute('role', 'status');
+        bar.setAttribute('aria-live', 'polite');
+        const msg =
+          reorderProgress.total > 0
+            ? `${reorderActionLabel}… ${reorderProgress.done} / ${reorderProgress.total} moves`
+            : `${reorderActionLabel}…`;
+        bar.appendChild(el('span', 'crate-plan__reorder-text', msg));
+        const cancelMoveBtn = el('button', 'crate-btn crate-btn--ghost crate-btn--small', 'Cancel');
+        cancelMoveBtn.type = 'button';
+        cancelMoveBtn.dataset.crateFocus = 'reorder-abort';
+        cancelMoveBtn.addEventListener('click', () => {
+          reorderAbortController?.abort(new DOMException('Cancelled by user', 'AbortError'));
+        });
+        bar.appendChild(cancelMoveBtn);
+        footFrag.appendChild(bar);
+      } else if (confirmingReorder && reorderEligibility.ok) {
+        const bar = el('div', 'crate-plan__reorder-bar');
+        const seqCount = plannedTarget?.sequencedCount ?? ordered.length;
+        const trailingCount = plannedTarget?.trailingUnsequencedCount ?? 0;
+        const trailingNote =
+          trailingCount > 0
+            ? ` ${trailingCount} unanalyzed item${trailingCount === 1 ? '' : 's'} move to the end.`
+            : '';
+        bar.appendChild(
+          el(
+            'span',
+            'crate-plan__reorder-text',
+            `Reorder ${seqCount} track${seqCount === 1 ? '' : 's'} in "${playlistTitle}"?${trailingNote}`,
+          ),
+        );
+        const barActions = el('div', 'crate-plan__reorder-actions');
+        const confirmBtn = el(
+          'button',
+          'crate-btn crate-btn--primary crate-btn--small',
+          'Confirm reorder',
+        );
+        confirmBtn.type = 'button';
+        confirmBtn.dataset.crateFocus = 'reorder-confirm';
+        confirmBtn.addEventListener('click', async () => {
+          const controller = new AbortController();
+          reorderAbortController = controller;
+          confirmingReorder = false;
+          reorderRunning = true;
+          reorderActionLabel = 'Reordering';
+          reorderProgress = { done: 0, total: plannedMoves.length };
+          conflictBackupUris = null;
+          render();
+
+          const uidByUri = new Map();
+          for (const item of rawSnapshot?.items ?? []) {
+            if (item?.kind === 'track' && item?.uid && !uidByUri.has(item.uri)) {
+              uidByUri.set(item.uri, item.uid);
+            }
+          }
+          const orderedUids = ordered.map((t) => uidByUri.get(t.uri)).filter(Boolean);
+
+          try {
+            const result = await reorderPlaylistInPlace(playlistUri, orderedUids, {
+              signal: controller.signal,
+              onProgress: ({ done, total }) => {
+                reorderProgress = { done, total };
+                if (!drawer.signal.aborted) render();
+              },
+            });
+            if (drawer.signal.aborted) return;
+            latestReorderEntry = await getLatestReorderEntry(playlistUri).catch(() => null);
+            rawSnapshot = await loadPlaylistRawSnapshot(playlistUri, {
+              signal: drawer.signal,
+            }).catch(() => rawSnapshot);
+            notify(
+              result.movesExecuted > 0
+                ? `Reordered "${playlistTitle}" (${result.movesExecuted} move${result.movesExecuted === 1 ? '' : 's'})`
+                : 'Playlist is already in this order',
+            );
+          } catch (err: any) {
+            if (drawer.signal.aborted) return;
+            latestReorderEntry = await getLatestReorderEntry(playlistUri).catch(() => null);
+            if (err?.name === 'AbortError' || controller.signal.aborted) {
+              notify('Playlist reorder cancelled');
+            } else {
+              notify(`Could not reorder playlist: ${err?.message || err}`, true);
+            }
+          } finally {
+            reorderRunning = false;
+            if (reorderAbortController === controller) reorderAbortController = null;
+            if (!drawer.signal.aborted) render();
+          }
+        });
+
+        const cancelConfirmBtn = el(
+          'button',
+          'crate-btn crate-btn--ghost crate-btn--small',
+          'Cancel',
+        );
+        cancelConfirmBtn.type = 'button';
+        cancelConfirmBtn.dataset.crateFocus = 'reorder-cancel';
+        cancelConfirmBtn.addEventListener('click', () => {
+          confirmingReorder = false;
+          render();
+        });
+        barActions.append(confirmBtn, cancelConfirmBtn);
+        bar.appendChild(barActions);
+        footFrag.appendChild(bar);
+      } else if (conflictBackupUris) {
+        const bar = el('div', 'crate-plan__reorder-bar');
+        bar.appendChild(
+          el(
+            'span',
+            'crate-plan__reorder-text',
+            'Playlist changed since it was reordered. Cannot undo in place.',
+          ),
+        );
+        const barActions = el('div', 'crate-plan__reorder-actions');
+        const backupBtn = el(
+          'button',
+          'crate-btn crate-btn--small',
+          'Save original as backup playlist',
+        );
+        backupBtn.type = 'button';
+        backupBtn.dataset.crateFocus = 'reorder-backup';
+        backupBtn.addEventListener('click', async () => {
+          backupBtn.disabled = true;
+          const urisToSave = conflictBackupUris;
+          await saveAsNewPlaylist(`${playlistTitle} (Backup)`, urisToSave);
+          conflictBackupUris = null;
+          if (!drawer.signal.aborted) render();
+        });
+        const dismissBtn = el('button', 'crate-btn crate-btn--ghost crate-btn--small', 'Dismiss');
+        dismissBtn.type = 'button';
+        dismissBtn.dataset.crateFocus = 'reorder-dismiss';
+        dismissBtn.addEventListener('click', () => {
+          conflictBackupUris = null;
+          render();
+        });
+        barActions.append(backupBtn, dismissBtn);
+        bar.appendChild(barActions);
+        footFrag.appendChild(bar);
+      } else if (latestReorderEntry) {
+        const bar = el('div', 'crate-plan__reorder-bar');
+        const bannerText =
+          latestReorderEntry.status === 'interrupted'
+            ? 'Previous reorder was interrupted.'
+            : 'Playlist reordered.';
+        bar.appendChild(el('span', 'crate-plan__reorder-text', bannerText));
+        const undoBtn = el('button', 'crate-btn crate-btn--small', 'Undo reorder');
+        undoBtn.type = 'button';
+        undoBtn.dataset.crateFocus = 'reorder-undo';
+        undoBtn.addEventListener('click', async () => {
+          const controller = new AbortController();
+          reorderAbortController = controller;
+          reorderRunning = true;
+          reorderActionLabel = 'Undoing reorder';
+          reorderProgress = { done: 0, total: 0 };
+          conflictBackupUris = null;
+          render();
+
+          try {
+            const res: any = await undoPlaylistReorder(playlistUri, {
+              signal: controller.signal,
+              onProgress: ({ done, total }) => {
+                reorderProgress = { done, total };
+                if (!drawer.signal.aborted) render();
+              },
+            });
+            if (drawer.signal.aborted) return;
+            if (res?.status === 'conflict') {
+              conflictBackupUris = Array.isArray(res.originalUris) ? res.originalUris : [];
+            } else if (res?.status === 'undone') {
+              latestReorderEntry = await getLatestReorderEntry(playlistUri).catch(() => null);
+              rawSnapshot = await loadPlaylistRawSnapshot(playlistUri, {
+                signal: drawer.signal,
+              }).catch(() => rawSnapshot);
+              notify('Restored original playlist order');
+            }
+          } catch (err: any) {
+            if (drawer.signal.aborted) return;
+            latestReorderEntry = await getLatestReorderEntry(playlistUri).catch(() => null);
+            if (err?.name === 'AbortError' || controller.signal.aborted) {
+              notify('Undo cancelled');
+            } else {
+              notify(`Could not undo reorder: ${err?.message || err}`, true);
+            }
+          } finally {
+            reorderRunning = false;
+            if (reorderAbortController === controller) reorderAbortController = null;
+            if (!drawer.signal.aborted) render();
+          }
+        });
+        bar.appendChild(undoBtn);
+        footFrag.appendChild(bar);
+      }
+    }
+
     const primaryActions = el('div', 'crate-drawer__actions');
 
     const queueBtn = el('button', 'crate-btn crate-btn--primary', 'Queue in Spotify');
@@ -1081,33 +1682,47 @@ export async function openSetPlanner(uris) {
 
     primaryActions.append(queueBtn, saveBtn);
 
-    if (isBridgeConfigured()) {
-      const dlBtn = el(
+    if (isPlaylistView) {
+      const reorderPlaylistBtn = el(
         'button',
-        'crate-btn',
-        downloading ? `Downloading ${downloadStatus}` : 'Download set',
+        'crate-btn crate-btn--ghost',
+        'Reorder this playlist',
       );
+      reorderPlaylistBtn.type = 'button';
+      reorderPlaylistBtn.dataset.crateFocus = 'reorder-playlist';
+      reorderPlaylistBtn.disabled = !reorderEligibility.ok || reorderRunning;
+      if (!reorderEligibility.ok && reorderEligibility.reason) {
+        reorderPlaylistBtn.title = reorderEligibility.reason;
+      }
+      reorderPlaylistBtn.addEventListener('click', () => {
+        if (reorderPlaylistBtn.disabled) return;
+        confirmingReorder = true;
+        conflictBackupUris = null;
+        render();
+      });
+      primaryActions.appendChild(reorderPlaylistBtn);
+    }
+
+    if (isBridgeConfigured()) {
+      const dlActive = Boolean(dlProgress?.active || downloading);
+      const dlBtn = el('button', 'crate-btn', dlActive ? 'Downloading…' : 'Download set');
       dlBtn.type = 'button';
       dlBtn.dataset.crateFocus = 'download';
-      dlBtn.disabled = downloading;
-      activeDlBtn = dlBtn;
+      dlBtn.disabled = dlActive;
       dlBtn.addEventListener('click', async () => {
         downloading = true;
-        downloadStatus = `0 / ${ordered.length}`;
         render();
-        await downloadTracks(
-          ordered.map((t) => t.uri),
-          {
-            trackMetaMap: buildTrackMetaMap(ordered),
-            onProgress: ({ done, total }: any) => {
-              downloadStatus = `${done} / ${total}`;
-              if (activeDlBtn) activeDlBtn.textContent = `Downloading ${downloadStatus}`;
+        try {
+          await downloadTracks(
+            ordered.map((t) => t.uri),
+            {
+              trackMetaMap: buildTrackMetaMap(ordered),
             },
-          },
-        );
-        downloading = false;
-        downloadStatus = '';
-        if (!drawer.signal.aborted) render();
+          );
+        } finally {
+          downloading = false;
+          if (!drawer.signal.aborted) render();
+        }
       });
       primaryActions.appendChild(dlBtn);
     }
@@ -1119,7 +1734,23 @@ export async function openSetPlanner(uris) {
     drawer.setFooter(footFrag);
   };
 
+  renderFn = render;
   render();
+
+  if (isPlaylistView && playlistUri) {
+    Promise.all([
+      loadPlaylistRawSnapshot(playlistUri, { signal: drawer.signal }).catch(() => null),
+      getLatestReorderEntry(playlistUri).catch(() => null),
+      idb.isAvailable().catch(() => false),
+    ]).then(([snapshot, latestEntry, hasIdb]) => {
+      if (drawer.signal.aborted) return;
+      rawSnapshot = snapshot;
+      latestReorderEntry = latestEntry;
+      idbAvailable = Boolean(hasIdb);
+      reorderMetaLoading = false;
+      render();
+    });
+  }
 }
 
 export function registerSetlistMenu() {
