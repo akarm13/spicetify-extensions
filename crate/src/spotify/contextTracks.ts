@@ -411,4 +411,122 @@ export function clearContextCache() {
   sourceCache.clear();
 }
 
+function classifyPlaylistItemKind(uri: string): 'track' | 'episode' | 'local' | 'other' {
+  if (uri.startsWith('spotify:track:')) return 'track';
+  if (uri.startsWith('spotify:episode:')) return 'episode';
+  if (uri.startsWith('spotify:local:')) return 'local';
+  return 'other';
+}
+
+/**
+ * Raw, un-deduplicated snapshot of a Spotify playlist with per-row `uid`, `uri`, `kind`,
+ * editability flags, and `snapshotId`. Never falls back to rendered DOM rows.
+ */
+export async function loadPlaylistRawSnapshot(playlistUri, { signal }: any = {}) {
+  throwIfAborted(signal);
+  if (typeof playlistUri !== 'string' || !playlistUri.startsWith('spotify:playlist:')) {
+    return null;
+  }
+
+  const api = (globalThis as any).Spicetify?.Platform?.PlaylistAPI;
+  const hasGetContents = typeof api?.getContents === 'function';
+  const hasGetPlaylist = typeof api?.getPlaylist === 'function';
+  if (!hasGetContents && !hasGetPlaylist) return null;
+
+  let meta: any = null;
+  let contentsSnapshotId: string | null = null;
+  let reportedTotal: number | null = null;
+
+  if (typeof api.getMetadata === 'function') {
+    throwIfAborted(signal);
+    meta = await api.getMetadata(playlistUri);
+    throwIfAborted(signal);
+  }
+
+  let fetchPage = null;
+  if (hasGetContents) {
+    fetchPage = async (offset, limit) => {
+      const res = await api.getContents(playlistUri, { offset, limit });
+      if (contentsSnapshotId == null && res?.snapshotId != null) {
+        contentsSnapshotId = res.snapshotId;
+      }
+      const totalLength = res?.totalLength ?? res?.total;
+      if (Number.isFinite(totalLength)) reportedTotal = totalLength;
+      return {
+        items: res?.items ?? [],
+        totalLength,
+      };
+    };
+  } else if (hasGetPlaylist) {
+    fetchPage = async (offset, limit) => {
+      const playlist = await api.getPlaylist(playlistUri, { offset, limit });
+      if (meta == null) meta = playlist?.metadata ?? playlist ?? null;
+      const contents = playlist?.contents ?? playlist;
+      if (contentsSnapshotId == null) {
+        contentsSnapshotId = contents?.snapshotId ?? playlist?.snapshotId ?? null;
+      }
+      const totalLength = contents?.totalLength ?? contents?.total;
+      if (Number.isFinite(totalLength)) reportedTotal = totalLength;
+      return {
+        items: contents?.items ?? [],
+        totalLength,
+      };
+    };
+  }
+
+  if (meta == null && hasGetContents && hasGetPlaylist) {
+    throwIfAborted(signal);
+    const playlist = await api.getPlaylist(playlistUri, { offset: 0, limit: 1 });
+    throwIfAborted(signal);
+    meta = playlist?.metadata ?? playlist ?? null;
+    if (contentsSnapshotId == null) {
+      contentsSnapshotId = playlist?.contents?.snapshotId ?? playlist?.snapshotId ?? null;
+    }
+  }
+
+  const rawItems = await paginate(fetchPage, { signal });
+  throwIfAborted(signal);
+
+  const seenTrackUris = new Set<string>();
+  let hasDuplicateTrackUris = false;
+  const items = rawItems.map((item, index) => {
+    const uri = String((item?.track ?? item)?.uri ?? item?.uri ?? '');
+    const kind = classifyPlaylistItemKind(uri);
+    if (kind === 'track') {
+      if (seenTrackUris.has(uri)) hasDuplicateTrackUris = true;
+      else seenTrackUris.add(uri);
+    }
+    return {
+      index,
+      uid: String(item?.uid ?? ''),
+      uri,
+      kind,
+    };
+  });
+
+  const totalLength = Math.max(
+    rawItems.total,
+    Number.isFinite(reportedTotal) ? reportedTotal : 0,
+    Number.isFinite(meta?.totalLength) ? meta.totalLength : 0,
+  );
+  const canEdit = Boolean(
+    (meta?.canAdd ?? true) &&
+    (meta?.canRemove ?? true) &&
+    (meta?.isOwnedBySelf || meta?.collaborative),
+  );
+  const snapshotId = meta?.snapshotId ?? contentsSnapshotId ?? null;
+
+  return {
+    name: String(meta?.name ?? ''),
+    items,
+    totalLength,
+    loadedCount: items.length,
+    renderedOnly: false,
+    canEdit,
+    collaborative: Boolean(meta?.collaborative),
+    snapshotId,
+    hasDuplicateTrackUris,
+  };
+}
+
 onCacheCleared(clearContextCache);

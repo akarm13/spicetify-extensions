@@ -259,6 +259,7 @@ export const idb = {
     idb.db = null;
     idb.initPromise = null;
   },
+  isAvailable: async () => (await ensureDb()) !== null,
   init: () => {
     if (idb.db) return Promise.resolve();
     if (idb.initPromise) return idb.initPromise;
