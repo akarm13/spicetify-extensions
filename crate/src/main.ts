@@ -142,19 +142,60 @@ async function start() {
   // One entry per watched list. Each holds its root, so entries for lists that have left the page
   // are dropped in `main`, or every playlist visited would stay in memory with its rows.
   const listWatches = new Set<{ root: Element; stop: () => void }>();
+  const watchedRoots = new WeakSet<Element>();
+
+  const isCrateNode = (node: Node) => {
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    const elNode = node as Element;
+    return (
+      elNode.classList.contains('crateCell') ||
+      elNode.classList.contains('crateHeaderCol') ||
+      elNode.classList.contains('crate-info') ||
+      elNode.classList.contains('crate-header-grip') ||
+      elNode.classList.contains('crate-chip') ||
+      elNode.classList.contains('crate-top') ||
+      elNode.classList.contains('crate-meta')
+    );
+  };
+
+  const isOnlyCrateMutation = (records: MutationRecord[]) =>
+    records.every((rec) => {
+      if (rec.target instanceof Element && rec.target.closest('.crateCell, .crateHeaderCol')) {
+        return true;
+      }
+      const changed = [...rec.addedNodes, ...rec.removedNodes].filter(
+        (n) => n.nodeType === Node.ELEMENT_NODE,
+      );
+      return changed.length > 0 && changed.every(isCrateNode);
+    });
 
   function createTracklistWatcher(render) {
     const updates = new WeakMap();
     return (tracklist, refresh) => {
       let update = updates.get(tracklist);
       if (!update) {
-        update = debounce(() => render(tracklist, rowObserver), 50);
-        const obs = new MutationObserver(update);
+        let pending = false;
+        const flush = () => {
+          pending = false;
+          if (!tracklist.isConnected) return;
+          render(tracklist, rowObserver);
+        };
+        update = () => {
+          if (pending) return;
+          pending = true;
+          queueMicrotask(flush);
+        };
+        const obs = new MutationObserver((records) => {
+          if (isOnlyCrateMutation(records)) return;
+          update();
+        });
         obs.observe(tracklist, { childList: true, subtree: true });
+        watchedRoots.add(tracklist);
         listWatches.add({
           root: tracklist,
           stop: () => {
             obs.disconnect();
+            watchedRoots.delete(tracklist);
             // Forgotten too, so a root that is attached again gets a fresh observer.
             updates.delete(tracklist);
           },
@@ -208,11 +249,30 @@ async function start() {
 
   main();
 
-  // Existing lists observe their own rows. Only structural changes can introduce a new list or widget.
+  // Existing lists observe their own rows. Only structural changes outside watched tracklists
+  // and Diaton's own overlays can introduce a new list or widget.
+  const isInsideWatchedRoot = (node: Node) => {
+    let cursor: Node | null = node;
+    while (cursor && cursor !== document.body) {
+      if (cursor instanceof Element && watchedRoots.has(cursor)) return true;
+      cursor = cursor.parentNode;
+    }
+    return false;
+  };
   const bodyObserver = new MutationObserver((records) => {
-    const structural = records.some(({ addedNodes, removedNodes }: any) =>
-      [...addedNodes, ...removedNodes].some((node) => node.nodeType === Node.ELEMENT_NODE),
-    );
+    const structural = records.some(({ target, addedNodes, removedNodes }: any) => {
+      if (
+        target instanceof Element &&
+        target.closest('.crate-drawer, .crate-popover, .crate-dl-pill, .crate-np')
+      ) {
+        return false;
+      }
+      if (isInsideWatchedRoot(target)) return false;
+      const changed = [...addedNodes, ...removedNodes].filter(
+        (node) => node.nodeType === Node.ELEMENT_NODE,
+      );
+      return changed.some((node) => !isCrateNode(node));
+    });
     if (structural) discover();
   });
   bodyObserver.observe(document.body, { childList: true, subtree: true });

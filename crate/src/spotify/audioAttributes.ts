@@ -95,19 +95,24 @@ function decodeAudioAttributesPayload(buf, start, end) {
 /**
  * `{ key, mode }` out of one trait entry.
  *
- * Spotify sends the key three ways - a note name, a mode, and a ready-made Camelot string - and
- * they are not always all present, so each is tried in turn and the first usable one wins.
+ * Spotify's `AUDIO_ATTRIBUTES_V2` protobuf defines `AudioKey.Mode` as:
+ *   0 = MODE_UNKNOWN, 1 = MODE_MINOR, 2 = MODE_MAJOR
+ * (unlike the older `audio-features` REST API where 0 = minor, 1 = major).
+ *
+ * Prefer the ready-made Camelot string Spotify's own Mix UI displays whenever present, and map
+ * the protobuf mode enum (`1 -> 0` minor, `2 -> 1` major) when falling back to key name + mode.
  */
 export function keyModeFromAttributes(attributes) {
   if (!attributes) return null;
 
   const camelot = keyFromCamelot(attributes.key?.camelot?.value);
+  if (camelot) return camelot;
+
   const named = pitchClassFromName(attributes.key?.key);
-  const mode =
-    attributes.key?.mode === 0 || attributes.key?.mode === 1 ? attributes.key.mode : null;
+  const rawMode = attributes.key?.mode;
+  const mode = rawMode === 1 ? 0 : rawMode === 2 ? 1 : null;
 
   if (named !== null && mode !== null) return { key: named, mode };
-  if (camelot) return camelot;
   return null;
 }
 

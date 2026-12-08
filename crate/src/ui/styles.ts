@@ -160,6 +160,7 @@ export function featureCss() {
     gap: 0;
     min-width: 0;
     max-width: 100%;
+    overflow: hidden;
     padding: var(--crate-s1) var(--crate-s3) var(--crate-s1) var(--crate-s1);
     border-radius: var(--crate-r-md);
     background-color: var(--crate-surface-card);

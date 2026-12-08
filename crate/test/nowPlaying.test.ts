@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  getNextQueueTrackUri,
   hideNativeMixBadge,
   nextUpWord,
   restoreNativeMixBadge,
   unmountNowPlaying,
   updateNowPlayingWidget,
 } from '../src/player/nowPlaying.ts';
+import { assessTransition } from '../src/music/mixing.ts';
 import { CONFIG, resetConfig } from '../src/config.ts';
 import { CACHE_SCHEMA_VERSION, trackDb } from '../src/data/trackCache.ts';
 
@@ -360,4 +362,106 @@ test('the player-bar card marks an uncertain key like the rows do, and keeps a w
   assert.equal(off.querySelector('.crate-chip__mark'), null);
   CONFIG.keyConfidence = true;
   assert.equal((await draw()).textContent, 'A (11B)?');
+});
+
+test('getNextQueueTrackUri skips delimiters, meta entries, and hidden tracks, and stops on episodes', (t) => {
+  const prevSpicetify = globalThis.Spicetify;
+  t.after(() => {
+    globalThis.Spicetify = prevSpicetify;
+  });
+
+  globalThis.Spicetify = {
+    Queue: {
+      nextTracks: [
+        { contextTrack: { uri: 'spotify:delimiter' } },
+        { contextTrack: { uri: 'spotify:meta:delimiter' } },
+        { contextTrack: { uri: 'spotify:track:hidden1', metadata: { hidden: 'true' } } },
+        { contextTrack: { uri: 'spotify:track:realnext1' } },
+      ],
+    },
+  };
+  assert.equal(getNextQueueTrackUri(), 'spotify:track:realnext1');
+
+  // If the first real upcoming item is an episode, return null instead of skipping past it.
+  globalThis.Spicetify = {
+    Queue: {
+      nextTracks: [
+        { contextTrack: { uri: 'spotify:delimiter' } },
+        { contextTrack: { uri: 'spotify:episode:ep1' } },
+        { contextTrack: { uri: 'spotify:track:afterep1' } },
+      ],
+    },
+  };
+  assert.equal(getNextQueueTrackUri(), null);
+});
+
+test('Next Up clears stale badge when next track has no key data, and 7A -> 7B is good mix', async (t) => {
+  const prevDocument = globalThis.document;
+  const prevSpicetify = globalThis.Spicetify;
+  const prevFetch = globalThis.fetch;
+
+  // Regression: Ice Veins (7A, D minor) -> 7B (F major) is relative major = good mix, not key clash.
+  const assessment = assessTransition(
+    { key: 2, mode: 0, tempo: 128 },
+    { key: 5, mode: 1, tempo: 128 },
+  );
+  assert.equal(assessment.level, 'great');
+  assert.equal(nextUpWord(assessment), 'good mix');
+
+  const cover = cardNode('div');
+  cover.setAttribute('data-testid', 'cover-art-container');
+  const info = cardNode('div', 'main-trackInfo-container');
+  const widget = cardNode('div');
+  widget.setAttribute('data-testid', 'now-playing-widget');
+  widget.append(cover, info);
+
+  globalThis.document = {
+    createElement: (tag) => cardNode(tag),
+    querySelectorAll: (sel) => (sel.includes('now-playing-widget') ? [widget] : []),
+  };
+  globalThis.fetch = async () => {
+    throw new Error('offline');
+  };
+  globalThis.Spicetify = {
+    Player: { data: { item: { uri: 'spotify:track:npcur1' } } },
+    Queue: { nextTracks: [{ contextTrack: { uri: 'spotify:track:npnext1' } }] },
+    Platform: {},
+  };
+
+  trackDb.npcur1 = {
+    v: CACHE_SCHEMA_VERSION,
+    source: 'audio-attributes-v2',
+    fetchedAt: Date.now(),
+    key: 2,
+    mode: 0,
+    tempo: 128,
+  };
+  trackDb.npnext1 = {
+    v: CACHE_SCHEMA_VERSION,
+    source: 'audio-attributes-v2',
+    fetchedAt: Date.now(),
+    key: 5,
+    mode: 1,
+    tempo: 128,
+  };
+
+  t.after(() => {
+    unmountNowPlaying();
+    delete trackDb.npcur1;
+    delete trackDb.npnext1;
+    resetConfig({ keepBridge: false });
+    globalThis.document = prevDocument;
+    globalThis.Spicetify = prevSpicetify;
+    globalThis.fetch = prevFetch;
+  });
+
+  await updateNowPlayingWidget();
+  const nextUp = widget.querySelector('.crate-nextup');
+  assert.ok(nextUp.textContent.includes('7B'));
+  assert.ok(nextUp.textContent.includes('good mix'));
+
+  // Queue changes to a track with no metadata: Next Up must clear instead of keeping 7B stuck.
+  globalThis.Spicetify.Queue.nextTracks = [{ contextTrack: { uri: 'spotify:track:unknownnext' } }];
+  await updateNowPlayingWidget();
+  assert.equal(nextUp.textContent, '');
 });

@@ -182,8 +182,8 @@ test('circuit breaker trips on 403, stops 101x storm, and preserves kind-10 meta
     { id: 't2', popularity: 64, year: 2023, isrc: 'USAAA2300002', durationMs: 225_000 },
   ]);
   const k222 = makeKind222Response([
-    { id: 't1', bpm: 126.2, keyName: 'A', mode: 0, camelot: '8A' },
-    { id: 't2', bpm: 130.0, keyName: 'E', mode: 1, camelot: '12B' },
+    { id: 't1', bpm: 126.2, keyName: 'A', mode: 1, camelot: '8A' },
+    { id: 't2', bpm: 130.0, keyName: 'E', mode: 2, camelot: '12B' },
   ]);
 
   globalThis.fetch = async (url, init) => {
@@ -336,7 +336,7 @@ test('getTrackSourceComparison compares cached features with on-demand AUDIO_ATT
 
   trackDb.cmp1 = { v: 3, source: 'audio-features', key: 9, mode: 0, tempo: 128 };
   const k222 = makeKind222Response([
-    { id: 'cmp1', bpm: 128.0, keyName: 'A', mode: 0, camelot: '8A' },
+    { id: 'cmp1', bpm: 128.0, keyName: 'A', mode: 1, camelot: '8A' },
   ]);
 
   globalThis.fetch = async () => ({
@@ -370,7 +370,7 @@ test("Spotify's mixing data wins over audio-features for key and tempo", async (
     const body = new Uint8Array(init?.body ?? []);
     const asksForAttributes = body.includes(222) || String(init?.body ?? '').includes('222');
     const response = asksForAttributes
-      ? makeKind222Response([{ id: 'mix1', bpm: 128.0, keyName: 'F#', mode: 1, camelot: '2B' }])
+      ? makeKind222Response([{ id: 'mix1', bpm: 128.0, keyName: 'F#', mode: 2, camelot: '2B' }])
       : new Uint8Array(0);
     return { ok: true, status: 200, arrayBuffer: async () => response.buffer };
   };
@@ -493,7 +493,7 @@ test('a record resolved while audio-features was rate-limited is partial and fet
   t.mock.method(globalThis.crypto, 'getRandomValues', (array) => array.fill(0));
   t.mock.timers.enable({ apis: ['Date'], now: 2_000_000 });
 
-  const k222 = makeKind222Response([{ id: 'p1', bpm: 128, keyName: 'A', mode: 0, camelot: '8A' }]);
+  const k222 = makeKind222Response([{ id: 'p1', bpm: 128, keyName: 'A', mode: 1, camelot: '8A' }]);
   let limited = true;
   globalThis.fetch = async (url, init) => {
     if (url.includes('/audio-features')) {
@@ -531,7 +531,7 @@ test('a 429 from extended-metadata stops further requests until it lifts, and ca
   t.mock.method(globalThis.crypto, 'getRandomValues', (array) => array.fill(0));
   t.mock.timers.enable({ apis: ['Date'], now: 3_000_000 });
 
-  const k222 = makeKind222Response([{ id: 'rl2', bpm: 128, keyName: 'A', mode: 0, camelot: '8A' }]);
+  const k222 = makeKind222Response([{ id: 'rl2', bpm: 128, keyName: 'A', mode: 1, camelot: '8A' }]);
   let limited = true;
   let posts = 0;
   globalThis.fetch = async (url, init) => {
@@ -736,7 +736,7 @@ test('the popover reading is written back, and the comparison is against what wa
   };
   trackDb.wb1 = before;
   const k222 = makeKind222Response([
-    { id: 'wb1', bpm: 128.0, keyName: 'F#', mode: 1, camelot: '2B' },
+    { id: 'wb1', bpm: 128.0, keyName: 'F#', mode: 2, camelot: '2B' },
   ]);
   let posts = 0;
   globalThis.fetch = async () => {
@@ -771,7 +771,7 @@ test('the popover reading does not invent a record for a track that has none', a
   resetMetadataState();
   await clearAllCache();
 
-  const k222 = makeKind222Response([{ id: 'wb2', bpm: 128.0, keyName: 'A', mode: 0 }]);
+  const k222 = makeKind222Response([{ id: 'wb2', bpm: 128.0, keyName: 'A', mode: 1 }]);
   globalThis.fetch = async () => okBytes(k222);
 
   const comparison = await getTrackSourceComparison('wb2');
@@ -837,7 +837,7 @@ test('tempo is stored to one decimal from both sources', async (t) => {
       dec1: { key: 9, mode: 0, tempo: 127.449, energy: 0.8 },
       dec2: { key: 9, mode: 0, tempo: 123.96, energy: 0.8 },
     },
-    attributes: { dec1: { bpm: 127.56, keyName: 'A', mode: 0 } },
+    attributes: { dec1: { bpm: 127.56, keyName: 'A', mode: 1 } },
   });
 
   const [both, featuresOnly] = await getTrackInfoBatch(['dec1', 'dec2']);
@@ -861,8 +861,8 @@ test('a second reading is kept only where both sources have one', async (t) => {
       keyOnly: { key: 4, mode: 1, tempo: 122.3, energy: 0.8 },
     },
     attributes: {
-      agree: { bpm: 128, keyName: 'A', mode: 0 },
-      attrOnly: { bpm: 126, keyName: 'A', mode: 0 },
+      agree: { bpm: 128, keyName: 'A', mode: 1 },
+      attrOnly: { bpm: 126, keyName: 'A', mode: 1 },
       // Mixing data with a tempo and no key: the key has one reading, the tempo two.
       keyOnly: { bpm: 61 },
     },
@@ -901,7 +901,7 @@ test('each source keeps its reading when a later fetch lacks it', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 5_000_000 });
 
   const features = { cf1: { key: 7, mode: 1, tempo: 124.2, energy: 0.8 } };
-  const attributes = { cf1: { bpm: 128, keyName: 'F#', mode: 1 } };
+  const attributes = { cf1: { bpm: 128, keyName: 'F#', mode: 2 } };
   globalThis.fetch = twoSources({ features, attributes });
 
   const first = await getTrackInfo('cf1');
@@ -964,7 +964,7 @@ test('a record from the previous schema resolves again once and gains the second
   let requests = 0;
   const reply = twoSources({
     features: { up1: { key: 7, mode: 1, tempo: 124.2, energy: 0.81 } },
-    attributes: { up1: { bpm: 127.6, keyName: 'F#', mode: 1 } },
+    attributes: { up1: { bpm: 127.6, keyName: 'F#', mode: 2 } },
   });
   globalThis.fetch = async (...args) => {
     requests += 1;
@@ -1003,8 +1003,8 @@ test('the popover reading keeps the one it replaces as the second reading', asyn
   globalThis.fetch = twoSources({
     features: null,
     attributes: {
-      alt1: { bpm: 127.56, keyName: 'F#', mode: 1 },
-      alt2: { bpm: 127.56, keyName: 'F#', mode: 1 },
+      alt1: { bpm: 127.56, keyName: 'F#', mode: 2 },
+      alt2: { bpm: 127.56, keyName: 'F#', mode: 2 },
     },
   });
 

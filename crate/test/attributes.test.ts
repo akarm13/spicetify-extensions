@@ -78,12 +78,22 @@ function encodeNestedField2AttrResponse(entries) {
   return toUint8Array(out);
 }
 
-test('trait key extraction prefers the explicit name and mode', () => {
-  // Full data: name + mode wins.
+test('trait key extraction prefers Camelot and maps AUDIO_ATTRIBUTES_V2 protobuf Mode enum', () => {
+  // Spotify AUDIO_ATTRIBUTES_V2 protobuf Mode: 0 = MODE_UNKNOWN, 1 = MODE_MINOR, 2 = MODE_MAJOR.
+  // Regression for Ice Veins: D minor (mode=1, camelot=7A) must decode to { key: 2, mode: 0 }, not 10B.
   assert.deepEqual(
-    keyModeFromAttributes({ key: { key: 'D#', mode: 0, camelot: { value: '2A' } } }),
-    { key: 3, mode: 0 },
+    keyModeFromAttributes({ key: { key: 'D', mode: 1, camelot: { value: '7A' } } }),
+    { key: 2, mode: 0 },
   );
+  // Camelot string present with major mode=2.
+  assert.deepEqual(
+    keyModeFromAttributes({ key: { key: 'F#', mode: 2, camelot: { value: '2B' } } }),
+    { key: 6, mode: 1 },
+  );
+  // Name + protobuf mode fallback when Camelot string is absent.
+  assert.deepEqual(keyModeFromAttributes({ key: { key: 'D', mode: 1 } }), { key: 2, mode: 0 });
+  assert.deepEqual(keyModeFromAttributes({ key: { key: 'D', mode: 2 } }), { key: 2, mode: 1 });
+  assert.equal(keyModeFromAttributes({ key: { key: 'D', mode: 0 } }), null);
   // Only a Camelot string.
   assert.deepEqual(keyModeFromAttributes({ key: { camelot: { value: '12B' } } }), {
     key: 4,
@@ -96,7 +106,7 @@ test('trait key extraction prefers the explicit name and mode', () => {
 
 test('decodeAudioAttributes handles both top-level field-3 and nested field-2 batch layouts', () => {
   const entries = [
-    { uri: 'spotify:track:abc123', bpm: 128.4, keyName: 'A', mode: 0, camelot: '8A' },
+    { uri: 'spotify:track:abc123', bpm: 128.4, keyName: 'A', mode: 1, camelot: '8A' },
     { uri: 'spotify:track:def456', bpm: 140.0, keyName: '', mode: -1, camelot: '11B' },
   ];
 
@@ -126,7 +136,7 @@ test('fetchAudioAttributesSingle fetches one track on demand', async (t) => {
   };
 
   const payload = encodeNestedField2AttrResponse([
-    { uri: 'spotify:track:single1', bpm: 124.0, keyName: 'F#', mode: 0, camelot: '11A' },
+    { uri: 'spotify:track:single1', bpm: 124.0, keyName: 'F#', mode: 1, camelot: '11A' },
   ]);
 
   globalThis.fetch = async () => ({

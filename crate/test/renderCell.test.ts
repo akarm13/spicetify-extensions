@@ -422,3 +422,166 @@ test('keyConfidence is a setting like its neighbours: on by default, a boolean, 
   config.resetConfig({ keepBridge: false });
   assert.equal(config.CONFIG.keyConfidence, true);
 });
+
+test('GridCoordinator.syncRowGrid stamps newly mounted rows synchronously from cached group template', async (t) => {
+  const { GridCoordinator } = await import('../src/tracklist/grid.ts');
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+
+  function makeStyle(initial: Record<string, string> = {}) {
+    const map = new Map(Object.entries(initial));
+    return {
+      width: initial.width || '',
+      minWidth: initial.minWidth || '',
+      cssText: '',
+      getPropertyValue: (k: string) => map.get(k) || '',
+      setProperty: (k: string, v: string) => map.set(k, v),
+      removeProperty: (k: string) => map.delete(k),
+    };
+  }
+
+  function makeEl(
+    tag: string,
+    { classes = [] as string[], attrs = {} as Record<string, string>, style = {} } = {},
+  ) {
+    const cls = new Set(classes);
+    const attrMap = new Map(Object.entries(attrs));
+    const elNode: any = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children: [] as any[],
+      dataset: (attrs['data-testid'] ? { testid: attrs['data-testid'] } : {}) as Record<
+        string,
+        string
+      >,
+      style: makeStyle(style),
+      clientWidth: 900,
+      textContent: '',
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => cls.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => cls.delete(x)),
+        contains: (c: string) => cls.has(c),
+      },
+      get className() {
+        return [...cls].join(' ');
+      },
+      get childElementCount() {
+        return elNode.children.length;
+      },
+      get lastElementChild() {
+        return elNode.children[elNode.children.length - 1] ?? null;
+      },
+      setAttribute(k: string, v: string) {
+        attrMap.set(k, String(v));
+        if (k === 'data-testid') elNode.dataset.testid = String(v);
+      },
+      getAttribute: (k: string) => attrMap.get(k) ?? null,
+      hasAttribute: (k: string) => attrMap.has(k),
+      removeAttribute: (k: string) => attrMap.delete(k),
+      getBoundingClientRect: () => ({ width: 80, height: 56 }),
+      appendChild(child: any) {
+        child.parentElement = elNode;
+        elNode.children.push(child);
+        return child;
+      },
+      matches(sel: string) {
+        return sel.split(',').some((raw) => {
+          const s = raw.trim();
+          if (s === 'main') return elNode.tagName === 'MAIN';
+          if (s === '[data-testid="playlist-tracklist"]')
+            return attrMap.get('data-testid') === 'playlist-tracklist';
+          if (s === '[data-testid="tracklist-row"]')
+            return attrMap.get('data-testid') === 'tracklist-row';
+          if (s === '.crateCell') return cls.has('crateCell');
+          if (s === '.crateHeaderCol') return cls.has('crateHeaderCol');
+          if (s === '.crateSeparateCol') return cls.has('crateSeparateCol');
+          if (s === '[role="gridcell"]:not(.crateSeparateCol)') {
+            return attrMap.get('role') === 'gridcell' && !cls.has('crateSeparateCol');
+          }
+          if (s === '[data-diaton-layout]') return attrMap.has('data-diaton-layout');
+          return false;
+        });
+      },
+      closest(sel: string) {
+        let cur: any = elNode;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel: string) {
+        const out: any[] = [];
+        for (const c of elNode.children) {
+          if (c.matches(sel)) out.push(c);
+          out.push(...c.querySelectorAll(sel));
+        }
+        return out;
+      },
+      querySelector(sel: string) {
+        return elNode.querySelectorAll(sel)[0] ?? null;
+      },
+    };
+    return elNode;
+  }
+
+  const main = makeEl('main');
+  const tracklist = makeEl('div', {
+    attrs: { 'data-testid': 'playlist-tracklist' },
+    style: { '--grid-template-columns': '[index] 16px [first] 4fr [last] 120px' },
+  });
+  main.appendChild(tracklist);
+
+  const makeRow = () => {
+    const row = makeEl('div', {
+      attrs: { 'data-testid': 'tracklist-row' },
+      style: { 'grid-template-columns': '[index] 16px [first] 4fr [last] 120px' },
+    });
+    row.appendChild(makeEl('div', { attrs: { role: 'gridcell' } }));
+    row.appendChild(makeEl('div', { attrs: { role: 'gridcell' } }));
+    row.appendChild(
+      makeEl('div', { classes: ['crateCell', 'crateSeparateCol'], style: { width: '96px' } }),
+    );
+    row.appendChild(makeEl('div', { attrs: { role: 'gridcell' } }));
+    return row;
+  };
+
+  const row1 = makeRow();
+  tracklist.appendChild(row1);
+
+  globalThis.window = {} as any;
+  globalThis.document = {
+    head: makeEl('head'),
+    body: main,
+    styleSheets: [],
+    getElementById: () => ({ textContent: '' }),
+    createElement: (tag: string) => makeEl(tag),
+    querySelector: (sel: string) => (sel === 'main' ? main : null),
+  } as any;
+  globalThis.getComputedStyle = () =>
+    ({
+      display: 'grid',
+      gridTemplateColumns: '16px 600px 96px 120px',
+      getPropertyValue: () => '',
+    }) as any;
+
+  t.after(() => {
+    GridCoordinator.cleanup();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.getComputedStyle = prevGetComputedStyle;
+  });
+
+  GridCoordinator.fitGridsNow();
+  const template1 = row1.style.getPropertyValue('grid-template-columns');
+  assert.ok(template1.includes('96px'), 'first row should receive 96px Diaton column');
+
+  // Newly virtualized row mounts and syncRowGrid stamps it synchronously with zero relayout of row1.
+  const row2 = makeRow();
+  tracklist.appendChild(row2);
+  GridCoordinator.syncRowGrid(row2, false);
+  assert.equal(row2.style.getPropertyValue('grid-template-columns'), template1);
+  assert.equal(row2.getAttribute('data-diaton-layout'), row1.getAttribute('data-diaton-layout'));
+});

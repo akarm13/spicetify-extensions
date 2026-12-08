@@ -366,7 +366,6 @@ function renderKey(info, trackUri) {
 }
 
 function renderMeta(info) {
-  metaHost.textContent = '';
   const parts = [];
   if (CONFIG.bpm) {
     const bpmText = formatBpm(info.tempo);
@@ -386,11 +385,18 @@ function clearNextUp() {
   nextUpHost.removeAttribute('aria-label');
 }
 
-function getNextQueueTrackUri() {
-  const next = Spicetify?.Queue?.nextTracks?.[0];
-  const uri = next?.contextTrack?.uri || next?.uri || null;
-  if (!uri || !uri.startsWith('spotify:track:')) return null;
-  return uri;
+export function getNextQueueTrackUri() {
+  const nextTracks = Spicetify?.Queue?.nextTracks;
+  if (!Array.isArray(nextTracks)) return null;
+  for (const next of nextTracks) {
+    const uri = next?.contextTrack?.uri || next?.uri || null;
+    if (!uri) continue;
+    const hidden =
+      next?.contextTrack?.metadata?.hidden === 'true' || next?.metadata?.hidden === 'true';
+    if (hidden || uri === 'spotify:delimiter' || uri.startsWith('spotify:meta:')) continue;
+    return uri.startsWith('spotify:track:') ? uri : null;
+  }
+  return null;
 }
 
 async function renderNextUp(currentInfo, seq, expectedTrackUri) {
@@ -411,7 +417,11 @@ async function renderNextUp(currentInfo, seq, expectedTrackUri) {
   const nextInfo = await getTrackInfo(nextId);
   if (seq !== renderSeq) return;
   if (Spicetify?.Player?.data?.item?.uri !== expectedTrackUri) return;
-  if (!nextUpHost || !nextUpHost.isConnected || !nextInfo) return;
+  if (!nextUpHost || !nextUpHost.isConnected) return;
+  if (!nextInfo) {
+    clearNextUp();
+    return;
+  }
 
   const nextCamelot = camelotFromKey(nextInfo.key, nextInfo.mode);
   const assessment = nextCamelot ? assessTransition(currentInfo, nextInfo) : null;

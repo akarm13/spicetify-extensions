@@ -7,7 +7,9 @@
 // 4: key and tempo now come from AUDIO_ATTRIBUTES_V2 first, so v3 records re-resolve once.
 // 5: the reading that lost is kept (`altKey`, `altMode`, `altTempo`) and tempo is stored to one
 // decimal, so v4 records re-resolve once. Until they have, an old record is still shown as it is.
-export const CACHE_SCHEMA_VERSION = 5;
+// 6: AUDIO_ATTRIBUTES_V2 protobuf `MODE_MINOR` (1) / `MODE_MAJOR` (2) decoding fixed so minor
+// keys cached as parallel major in v5 re-resolve cleanly once.
+export const CACHE_SCHEMA_VERSION = 6;
 export const NEGATIVE_TTL_MS = 24 * 60 * 60 * 1000;
 export const MAX_MEMORY_ENTRIES = 5000;
 export const DB_NAME = 'crate-tracks';

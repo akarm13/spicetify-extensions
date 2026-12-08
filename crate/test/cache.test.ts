@@ -195,10 +195,10 @@ test('a record cached under the previous schema is still shown until it has been
   await clearAllCache();
   t.mock.method(console, 'warn', () => {});
 
-  // Schema 5 keeps the second reading and a decimal tempo; this is what 1.0.3 left on disk.
-  assert.equal(CACHE_SCHEMA_VERSION, 5);
+  // Schema 6 fixes AUDIO_ATTRIBUTES_V2 minor/major mode decoding; v5 records re-resolve once.
+  assert.equal(CACHE_SCHEMA_VERSION, 6);
   const old = {
-    v: 4,
+    v: CACHE_SCHEMA_VERSION - 1,
     source: 'audio-attributes-v2',
     fetchedAt: Date.now(),
     key: 9,

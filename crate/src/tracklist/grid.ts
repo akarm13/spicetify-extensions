@@ -72,12 +72,24 @@ interface TracklistGroup {
   columnCells: HTMLElement[];
 }
 
+interface GroupLayoutCache {
+  nativeVar: string;
+  appliedTemplate: string;
+  strategy: 'css' | 'px' | '';
+  endMinWidth: number;
+  extraWidth: number;
+  signature: string;
+  clientWidth: number;
+}
+
 const layoutRecords = new WeakMap<HTMLElement, GridRecord>();
 const stylesheetTemplateCache = new Map<string, string | null>();
 const watchedStyleContainers = new WeakSet<Element>();
+let groupLayouts = new WeakMap<Element, GroupLayoutCache>();
 
 let stylesMounted = false;
 let forceRelayout = false;
+let fittingNow = false;
 let pendingFrame = 0;
 let styleMutationFrame = 0;
 let observedMainEl: Element | null = null;
@@ -462,96 +474,199 @@ function hasDiatonCell(container: Element): boolean {
   return container.querySelector('.crateCell, .crateHeaderCol') !== null;
 }
 
-function fitGridsNow() {
-  if (typeof document === 'undefined') return;
-  ensureLayoutStyles();
-
-  const groups = new Map<Element, TracklistGroup>();
-  const staleGrids = new Set<HTMLElement>();
-
-  const getOrCreateGroup = (row: HTMLElement): TracklistGroup => {
-    const host = row.closest(TRACKLIST_CONTAINER_SELECTOR) ?? document.body;
-    let group = groups.get(host);
-    if (!group) {
-      group = {
-        grids: [],
-        headerEndCell: null,
-        widestRowEndCell: null,
-        widestRowRank: -1,
-        columnCells: [],
-      };
-      groups.set(host, group);
+function stampGridWithCache(grid: HTMLElement, cached: GroupLayoutCache) {
+  if (!cached.appliedTemplate) return;
+  const inlineNow = grid.style.getPropertyValue('grid-template-columns');
+  let record = layoutRecords.get(grid);
+  if (!record) {
+    record = {
+      node: grid,
+      originalInline: inlineNow !== cached.appliedTemplate ? inlineNow : '',
+      appliedTemplate: cached.appliedTemplate,
+      signature: cached.signature,
+      strategy: cached.strategy,
+    };
+    layoutRecords.set(grid, record);
+  } else {
+    if (inlineNow && inlineNow !== record.appliedTemplate && inlineNow !== cached.appliedTemplate) {
+      record.originalInline = inlineNow;
     }
-    return group;
-  };
-
-  const inspect = (row: HTMLElement, isHeader: boolean) => {
-    const endCell = findTrailingCell(row, isHeader);
-    const grid = endCell?.parentElement as HTMLElement | null;
-    if (!grid) return;
-
-    if (!hasDiatonCell(row)) {
-      if (grid.hasAttribute(LAYOUT_STAMP_ATTR)) staleGrids.add(grid);
-      return;
-    }
-
-    if (getComputedStyle(grid).display !== 'grid') return;
-    const group = getOrCreateGroup(row);
-    group.grids.push(grid);
-
-    if (group.columnCells.length < 10) {
-      const colEl = row.querySelector<HTMLElement>('.crateSeparateCol');
-      if (colEl) group.columnCells.push(colEl);
-    }
-
-    if (isHeader) {
-      if (!group.headerEndCell) group.headerEndCell = endCell;
-      return;
-    }
-
-    const rank = (endCell.textContent?.length ?? 0) + endCell.childElementCount * 10;
-    if (rank > group.widestRowRank) {
-      group.widestRowRank = rank;
-      group.widestRowEndCell = endCell;
-    }
-  };
-
-  for (const header of queryHeaderRows()) inspect(header, true);
-  for (const row of queryTrackRows()) inspect(row, false);
-
-  const main = document.querySelector('main');
-  if (main) {
-    for (const stamped of main.querySelectorAll<HTMLElement>(`[${LAYOUT_STAMP_ATTR}]`)) {
-      if (!hasDiatonCell(stamped)) staleGrids.add(stamped);
-    }
+    record.appliedTemplate = cached.appliedTemplate;
+    record.signature = cached.signature;
+    record.strategy = cached.strategy;
   }
 
-  for (const grid of staleGrids) resetGrid(grid);
+  if (inlineNow !== cached.appliedTemplate) {
+    grid.style.setProperty('grid-template-columns', cached.appliedTemplate, 'important');
+  }
+  const stamp = cached.strategy || 'none';
+  if (grid.getAttribute(LAYOUT_STAMP_ATTR) !== stamp) {
+    grid.setAttribute(LAYOUT_STAMP_ATTR, stamp);
+  }
+}
 
-  for (const group of groups.values()) {
-    let endMinWidth = 0;
-    if (group.headerEndCell) {
-      endMinWidth = Math.max(
-        endMinWidth,
-        Math.ceil(group.headerEndCell.getBoundingClientRect().width),
-      );
-    }
-    if (group.widestRowEndCell) {
-      endMinWidth = Math.max(
-        endMinWidth,
-        Math.ceil(group.widestRowEndCell.getBoundingClientRect().width),
-      );
-    }
+function syncRowGrid(row: Element, isHeader: boolean) {
+  if (typeof document === 'undefined' || !row || !hasDiatonCell(row)) return;
+  ensureLayoutStyles();
+  const endCell = findTrailingCell(row, isHeader);
+  const grid = endCell?.parentElement as HTMLElement | null;
+  if (!grid) return;
 
-    let extraWidth = 0;
-    if (group.columnCells.length > 0) {
-      for (const sample of group.columnCells) {
-        extraWidth = Math.max(extraWidth, Math.ceil(sample.getBoundingClientRect().width));
+  const host = row.closest(TRACKLIST_CONTAINER_SELECTOR) ?? document.body;
+  const cached = groupLayouts.get(host);
+  if (cached?.appliedTemplate) {
+    stampGridWithCache(grid, cached);
+    return;
+  }
+
+  if (!fittingNow && typeof getComputedStyle === 'function') {
+    try {
+      if (getComputedStyle(grid).display === 'grid') {
+        fitGridsNow();
+        return;
       }
-      if (extraWidth <= 0) extraWidth = DEFAULT_COLUMN_PX;
+    } catch {
+      // Fall through to scheduled fit.
+    }
+  }
+  scheduleFit();
+}
+
+function fitGridsNow() {
+  if (typeof document === 'undefined' || fittingNow) return;
+  fittingNow = true;
+  try {
+    ensureLayoutStyles();
+
+    const groups = new Map<Element, TracklistGroup>();
+    const staleGrids = new Set<HTMLElement>();
+
+    const getOrCreateGroup = (row: HTMLElement): TracklistGroup => {
+      const host = row.closest(TRACKLIST_CONTAINER_SELECTOR) ?? document.body;
+      let group = groups.get(host);
+      if (!group) {
+        group = {
+          grids: [],
+          headerEndCell: null,
+          widestRowEndCell: null,
+          widestRowRank: -1,
+          columnCells: [],
+        };
+        groups.set(host, group);
+      }
+      return group;
+    };
+
+    const inspect = (row: HTMLElement, isHeader: boolean) => {
+      const endCell = findTrailingCell(row, isHeader);
+      const grid = endCell?.parentElement as HTMLElement | null;
+      if (!grid) return;
+
+      if (!hasDiatonCell(row)) {
+        if (grid.hasAttribute(LAYOUT_STAMP_ATTR)) staleGrids.add(grid);
+        return;
+      }
+
+      if (getComputedStyle(grid).display !== 'grid') return;
+      const group = getOrCreateGroup(row);
+      group.grids.push(grid);
+
+      if (group.columnCells.length < 10) {
+        const colEl = row.querySelector<HTMLElement>('.crateSeparateCol');
+        if (colEl) group.columnCells.push(colEl);
+      }
+
+      if (isHeader) {
+        if (!group.headerEndCell) group.headerEndCell = endCell;
+        return;
+      }
+
+      const rank = (endCell.textContent?.length ?? 0) + endCell.childElementCount * 10;
+      if (rank > group.widestRowRank) {
+        group.widestRowRank = rank;
+        group.widestRowEndCell = endCell;
+      }
+    };
+
+    for (const header of queryHeaderRows()) inspect(header, true);
+    for (const row of queryTrackRows()) inspect(row, false);
+
+    const main = document.querySelector('main');
+    if (main) {
+      for (const stamped of main.querySelectorAll<HTMLElement>(`[${LAYOUT_STAMP_ATTR}]`)) {
+        if (!hasDiatonCell(stamped)) staleGrids.add(stamped);
+      }
     }
 
-    applyBatchLayout(group.grids, endMinWidth, extraWidth);
+    for (const grid of staleGrids) resetGrid(grid);
+
+    for (const [host, group] of groups.entries()) {
+      if (forceRelayout) groupLayouts.delete(host);
+      const prev = groupLayouts.get(host);
+      const nativeVar =
+        (host as HTMLElement).style?.getPropertyValue?.('--grid-template-columns')?.trim() || '';
+
+      let measuredEndMinWidth = 0;
+      if (group.headerEndCell) {
+        measuredEndMinWidth = Math.max(
+          measuredEndMinWidth,
+          Math.ceil(group.headerEndCell.getBoundingClientRect().width),
+        );
+      }
+      if (group.widestRowEndCell) {
+        measuredEndMinWidth = Math.max(
+          measuredEndMinWidth,
+          Math.ceil(group.widestRowEndCell.getBoundingClientRect().width),
+        );
+      }
+      const endMinWidth =
+        !forceRelayout && prev
+          ? Math.max(prev.endMinWidth, measuredEndMinWidth)
+          : measuredEndMinWidth;
+
+      let extraWidth = 0;
+      if (group.columnCells.length > 0) {
+        for (const sample of group.columnCells) {
+          const explicit = parseFloat(sample.style?.width || '');
+          const w =
+            Number.isFinite(explicit) && explicit > 0
+              ? Math.ceil(explicit)
+              : Math.ceil(sample.getBoundingClientRect().width);
+          extraWidth = Math.max(extraWidth, w);
+        }
+        if (extraWidth <= 0) extraWidth = DEFAULT_COLUMN_PX;
+      }
+
+      const firstGridWidth = Math.round(group.grids[0]?.clientWidth ?? 0);
+      if (
+        !forceRelayout &&
+        prev?.appliedTemplate &&
+        prev.nativeVar === nativeVar &&
+        prev.endMinWidth === endMinWidth &&
+        prev.extraWidth === extraWidth &&
+        (prev.strategy !== 'px' || Math.abs(prev.clientWidth - firstGridWidth) <= 1)
+      ) {
+        for (const grid of group.grids) stampGridWithCache(grid, prev);
+        continue;
+      }
+
+      applyBatchLayout(group.grids, endMinWidth, extraWidth);
+
+      const sampleRecord = group.grids.length > 0 ? layoutRecords.get(group.grids[0]) : undefined;
+      if (sampleRecord?.appliedTemplate) {
+        groupLayouts.set(host, {
+          nativeVar,
+          appliedTemplate: sampleRecord.appliedTemplate,
+          strategy: sampleRecord.strategy,
+          endMinWidth,
+          extraWidth,
+          signature: sampleRecord.signature,
+          clientWidth: firstGridWidth,
+        });
+      }
+    }
+  } finally {
+    fittingNow = false;
   }
 }
 
@@ -563,6 +678,7 @@ function ensureObservers() {
   if (!resizeWatcher && typeof ResizeObserver === 'function') {
     resizeWatcher = new ResizeObserver(() => {
       stylesheetTemplateCache.clear();
+      groupLayouts = new WeakMap();
       scheduleFit(true);
     });
   }
@@ -575,7 +691,7 @@ function ensureObservers() {
 
   if (!styleWatcher && typeof MutationObserver === 'function') {
     styleWatcher = new MutationObserver((mutations) => {
-      if (styleMutationFrame) return;
+      if (styleMutationFrame || fittingNow) return;
       const drifted = mutations.some((m) => {
         const target = m.target as HTMLElement | null;
         if (!target?.style) return false;
@@ -583,14 +699,18 @@ function ensureObservers() {
         if (record) {
           return target.style.getPropertyValue('grid-template-columns') !== record.appliedTemplate;
         }
-        return (
-          target.style.cssText.includes('--') &&
-          target.querySelector(`[${LAYOUT_STAMP_ATTR}]`) !== null
-        );
+        const cachedGroup = groupLayouts.get(target);
+        if (cachedGroup) {
+          const currentVar = target.style.getPropertyValue('--grid-template-columns').trim();
+          return currentVar !== cachedGroup.nativeVar;
+        }
+        return false;
       });
       if (!drifted) return;
       styleMutationFrame = requestAnimationFrame(() => {
         styleMutationFrame = 0;
+        stylesheetTemplateCache.clear();
+        groupLayouts = new WeakMap();
         forceRelayout = true;
         try {
           fitGridsNow();
@@ -613,7 +733,10 @@ function ensureObservers() {
 
 function scheduleFit(force = false) {
   if (typeof requestAnimationFrame !== 'function') return;
-  if (force) forceRelayout = true;
+  if (force) {
+    forceRelayout = true;
+    groupLayouts = new WeakMap();
+  }
   ensureObservers();
   if (pendingFrame) cancelAnimationFrame(pendingFrame);
   pendingFrame = requestAnimationFrame(() => {
@@ -639,6 +762,7 @@ function cleanup() {
   pendingFrame = 0;
   styleMutationFrame = 0;
   observedMainEl = null;
+  groupLayouts = new WeakMap();
 }
 
 export const GridCoordinator = {
@@ -646,9 +770,13 @@ export const GridCoordinator = {
   getRowInsertionPoint: findTrailingCell,
   getAllHeaderRows: queryHeaderRows,
   getAllTrackRows: queryTrackRows,
+  syncRowGrid,
   fitGridsNow,
   scheduleFit,
   bindObservers: ensureObservers,
-  clearSpecCache: () => stylesheetTemplateCache.clear(),
+  clearSpecCache: () => {
+    stylesheetTemplateCache.clear();
+    groupLayouts = new WeakMap();
+  },
   cleanup,
 };

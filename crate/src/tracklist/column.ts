@@ -20,6 +20,7 @@ let enqueueTrackLookup: ((id: string, row: Element) => void) | null = null;
 
 // Set per render: true while Spotify's own BPM/Key columns suppress ours.
 let mixingHidesBpm = false;
+let mixingStateByRoot = new WeakMap<Element, boolean>();
 const shownTracks = new Set<string>();
 
 // Tracks whose metadata we already tried to upgrade this session (prevents refetch loops).
@@ -31,6 +32,7 @@ export function setQueueTrackInfo(fn: (id: string, row: Element) => void) {
 
 export function resetColumnState() {
   mixingHidesBpm = false;
+  mixingStateByRoot = new WeakMap();
   upgradeAttempts.clear();
 }
 
@@ -61,13 +63,23 @@ const NATIVE_MIX_LABELS = new Set([
 function nativeMixingColumnsVisible(root: any = null) {
   const allHeaders = GridCoordinator.getAllHeaderRows();
   const headers = root ? allHeaders.filter((h) => root.contains(h)) : allHeaders;
+  if (headers.length === 0) {
+    if (root && mixingStateByRoot.has(root)) return mixingStateByRoot.get(root)!;
+    return false;
+  }
+  let found = false;
   for (const header of headers) {
     for (const cell of header.querySelectorAll('[role="columnheader"]')) {
       if (cell.closest('.crateHeaderCol')) continue;
-      if (NATIVE_MIX_LABELS.has(cell.textContent.trim().toLowerCase())) return true;
+      if (NATIVE_MIX_LABELS.has(cell.textContent.trim().toLowerCase())) {
+        found = true;
+        break;
+      }
     }
+    if (found) break;
   }
-  return false;
+  if (root) mixingStateByRoot.set(root, found);
+  return found;
 }
 
 function anyMetaFieldEnabled(config: any = CONFIG) {
@@ -278,6 +290,7 @@ function ensureHeaderCell(headerRow: Element) {
   }
   attachResizeGrip(col);
   mountCellInRow(col, trailing, true);
+  GridCoordinator.syncRowGrid(headerRow, true);
 }
 
 function ensureRowCell(trackRow: Element): HTMLElement | null {
@@ -288,6 +301,7 @@ function ensureRowCell(trackRow: Element): HTMLElement | null {
   let cell = trackRow.querySelector<HTMLElement>('.crateCell');
   if (!cell) cell = el('div', 'crateCell');
   mountCellInRow(cell, trailing, false);
+  GridCoordinator.syncRowGrid(trackRow, false);
   return cell;
 }
 
@@ -370,7 +384,9 @@ export function addInfoToTrack(track, isRecommendation: any = false) {
     return;
   }
 
-  const mixing = !isRecommendation && CONFIG.hideWithMixing && nativeMixingColumnsVisible();
+  const tracklistRoot = !isRecommendation ? (track.closest?.(ROOT_SELECTORS) ?? null) : null;
+  const mixing =
+    !isRecommendation && CONFIG.hideWithMixing && nativeMixingColumnsVisible(tracklistRoot);
   mixingHidesBpm = mixing;
   const showBpm = CONFIG.bpm && !mixing;
 
@@ -502,6 +518,17 @@ export function updateTracklist(tracklist: Element | null, rowObserver: Intersec
       if (row.dataset.crateSkip === (uri || 'non-track')) continue;
     } else if (row.dataset.crateSkip) {
       delete row.dataset.crateSkip;
+    }
+
+    // Reserve the column slot and stamp the grid template synchronously before paint so newly
+    // virtualized rows never shift columns or wrap onto a second line while scrolling.
+    if (id && trackDb[id]) {
+      addInfoToTrack(row, recommended);
+      continue;
+    }
+
+    if (id) {
+      ensureRowCell(row);
     }
 
     if (!rendered && id) {
