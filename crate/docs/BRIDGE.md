@@ -159,7 +159,7 @@ tagged `v<version>`), then rebuild or copy, and restart:
 
 ```sh
 cd diaton
-git fetch --tags && git checkout v1.2.0   # the version Diaton asks for
+git fetch --tags && git checkout v1.2.1   # the version Diaton asks for
 
 # Docker (option A): rebuild, then start it again with the same `docker run` as before
 cd crate/bridge && docker build -t crate-bridge .

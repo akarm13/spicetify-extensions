@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-const { CONFIG, isBridgeConfigured } = await import('../src/config.ts');
+const { CONFIG, DOWNLOAD_FORMATS, isBridgeConfigured } = await import('../src/config.ts');
 const { VERSION } = await import('../src/version.ts');
 const {
   BRIDGE_UPDATE_GUIDE_URL,
@@ -20,8 +20,13 @@ const {
   MIN_HELPER_VERSION,
   parseVersion,
 } = await import('../src/spotify/bridge.ts');
-const { downloadTracks, ensureHelperReady, forgetHelperReady, forgetHelperVersionNotice } =
-  await import('../src/download/menu.ts');
+const {
+  downloadTracks,
+  ensureHelperReady,
+  forgetHelperReady,
+  forgetHelperVersionNotice,
+  registerDownloadMenu,
+} = await import('../src/download/menu.ts');
 
 function withConfig(t, patch) {
   const saved = { ...CONFIG };
@@ -459,4 +464,118 @@ test('with the helper out of date and a step missing, the missing step is what i
   });
   assert.equal(ok, false);
   assert.deepEqual(notes, ['Downloads need one more step: Signed in to Tidal']);
+});
+
+test('per-track format override sends the chosen format and re-checks ffmpeg when needed', async (t) => {
+  const sentFormats = [];
+  withConfig(t, { endpoint: '', token: '', downloadFormat: 'flac' });
+  globalThis.Spicetify = { showNotification: () => {} };
+
+  // Passing a native FLAC check must not skip the ffmpeg check for MP3.
+  const checkedFormats = [];
+  const statusFn = async ({ format }) => {
+    checkedFormats.push(format);
+    if (format === 'mp3') {
+      return {
+        local: true,
+        ready: false,
+        reachable: true,
+        steps: [{ id: 'ffmpeg', ok: false, label: 'ffmpeg for MP3' }],
+      };
+    }
+    return { local: true, ready: true, reachable: true, steps: [] };
+  };
+  assert.equal(
+    await ensureHelperReady({
+      format: 'flac',
+      statusFn,
+      openSettingsFn: () => {},
+      notifyFn: () => {},
+      now: () => 2_000_000,
+    }),
+    true,
+  );
+  assert.equal(
+    await ensureHelperReady({
+      format: 'mp3',
+      statusFn,
+      openSettingsFn: () => {},
+      notifyFn: () => {},
+      now: () => 2_005_000,
+    }),
+    false,
+  );
+  assert.deepEqual(checkedFormats, ['flac', 'mp3']);
+
+  globalThis.fetch = async (_url, init) => {
+    if (init?.method === 'POST') {
+      sentFormats.push(JSON.parse(init.body).format);
+      return { ok: true, status: 202, json: async () => ({ id: 'j-mp3', status: 'queued' }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        id: 'j-mp3',
+        status: 'downloaded',
+        format: 'mp3',
+        file: '/Users/me/Music/Diaton/Artist - Track [1].mp3',
+        saved_locally: true,
+        audio: { codec: 'MP3', bitrate: 320000, sample_rate_hz: 44100 },
+      }),
+    };
+  };
+
+  const res = await downloadTracks(['spotify:track:4cOdK2wGLETKBW3PvgPWqT'], {
+    format: 'mp3',
+    ensureReadyFn: async () => true,
+  });
+  assert.equal(res.saved, 1);
+  assert.deepEqual(sentFormats, ['mp3']);
+  assert.equal(CONFIG.downloadFormat, 'flac', 'default setting stays untouched');
+});
+
+test('registerDownloadMenu exposes a per-format submenu on track right-click', (t) => {
+  withConfig(t, {});
+  const registered = [];
+  const deregistered = [];
+
+  class FakeItem {
+    constructor(name, onClick, shouldAdd) {
+      this.name = name;
+      this.onClick = onClick;
+      this.shouldAdd = shouldAdd;
+    }
+  }
+  class FakeSubMenu {
+    constructor(name, subItems, shouldAdd) {
+      this.name = name;
+      this.subItems = subItems;
+      this.shouldAdd = shouldAdd;
+    }
+    register() {
+      registered.push(this);
+    }
+    deregister() {
+      deregistered.push(this);
+    }
+  }
+
+  globalThis.Spicetify = {
+    ContextMenu: { Item: FakeItem, SubMenu: FakeSubMenu },
+    SVGIcons: { download: '<svg/>' },
+  };
+
+  const dispose = registerDownloadMenu();
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0].name, 'Download track');
+  assert.deepEqual(
+    registered[0].subItems.map((item) => item.name),
+    DOWNLOAD_FORMATS.map((fmt) => fmt.label),
+  );
+  assert.equal(registered[0].shouldAdd(['spotify:track:abc']), true);
+  assert.equal(registered[0].shouldAdd(['spotify:album:abc']), false);
+
+  dispose();
+  assert.equal(deregistered.length, 1);
 });

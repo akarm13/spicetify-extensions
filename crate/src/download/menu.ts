@@ -1,4 +1,4 @@
-import { CONFIG, isBridgeConfigured } from '../config.ts';
+import { CONFIG, DOWNLOAD_FORMATS, DOWNLOAD_FORMAT_BY_ID, isBridgeConfigured } from '../config.ts';
 import { trackDb } from '../data/trackCache.ts';
 import { camelotFromKey, keyName } from '../music/theory.ts';
 import {
@@ -31,7 +31,7 @@ import { enqueueDownloadBatch } from './progress.ts';
 /** How long a passing helper check is trusted before a Download checks again. */
 const HELPER_READY_TTL_MS = 60_000;
 
-let lastReady = 0;
+let lastReadyByNeed: Record<string, number> = {};
 let warnedOutdated = false;
 
 /**
@@ -43,15 +43,18 @@ let warnedOutdated = false;
  * once per session that it is out of date and where to update it.
  */
 export async function ensureHelperReady({
+  format = CONFIG.downloadFormat,
   statusFn = helperStatus,
   openSettingsFn = openSettings,
   notifyFn = notify,
   now = Date.now,
 }: any = {}) {
-  if (now() - lastReady < HELPER_READY_TTL_MS) return true;
-  const status = await statusFn();
+  const needKey = DOWNLOAD_FORMAT_BY_ID[format]?.needsFfmpeg ? 'ffmpeg' : 'native';
+  if (now() - (lastReadyByNeed[needKey] || 0) < HELPER_READY_TTL_MS) return true;
+  const status = await statusFn({ format });
   if (status.ready) {
-    lastReady = now();
+    lastReadyByNeed[needKey] = now();
+    if (needKey === 'ffmpeg') lastReadyByNeed.native = now();
     if (status.outdated && !warnedOutdated) {
       warnedOutdated = true;
       notifyFn(helperVersionMessage(status.version, { local: status.local, short: true }), true);
@@ -72,7 +75,7 @@ export async function ensureHelperReady({
 }
 
 export function forgetHelperReady() {
-  lastReady = 0;
+  lastReadyByNeed = {};
 }
 
 /** Let the out-of-date notice show again. For tests: a session shows it once. */
@@ -426,11 +429,11 @@ export function chooseCandidate(job, { expectedDurationMs = null, signal = null 
 
 async function runJob(
   url,
-  { folder, metadata, signal, deliverOpts, quiet = false, onStage }: any = {},
+  { folder, metadata, format, signal, deliverOpts, quiet = false, onStage }: any = {},
 ) {
   const queued = await createJob(url, {
     metadata,
-    format: CONFIG.downloadFormat,
+    format: format ?? CONFIG.downloadFormat,
     signal,
   });
   const jobId = queued?.id;
@@ -497,11 +500,21 @@ async function runJob(
 
 async function downloadOne(
   uri,
-  { folder, metadata, signal, chooseCandidateFn, deliverOpts, quiet = false, onStage }: any = {},
+  {
+    folder,
+    metadata,
+    format,
+    signal,
+    chooseCandidateFn,
+    deliverOpts,
+    quiet = false,
+    onStage,
+  }: any = {},
 ) {
   const result = await runJob(spotifyTrackUrl(uri), {
     folder,
     metadata,
+    format,
     signal,
     deliverOpts,
     quiet,
@@ -527,6 +540,7 @@ async function downloadOne(
     const picked = await runJob(tidalTrackUrl(tidalId), {
       folder,
       metadata,
+      format,
       signal,
       deliverOpts,
       quiet,
@@ -564,6 +578,7 @@ function dedupeTrackUris(uris) {
 export async function downloadTracks(
   uris,
   {
+    format,
     onProgress,
     trackMetaMap,
     signal,
@@ -574,13 +589,14 @@ export async function downloadTracks(
     ensureReadyFn = ensureHelperReady,
   }: any = {},
 ) {
+  const resolvedFormat = format || CONFIG.downloadFormat;
   const empty = { saved: 0, skipped: 0, failed: 0, cancelled: 0, total: 0 };
   if (!isBridgeConfigured()) {
     notify('A remote bridge needs its token. Add it in Diaton settings.', true);
     openSettings({ section: 'downloads' });
     return empty;
   }
-  if (isLocalHelper() && !(await ensureReadyFn())) return empty;
+  if (isLocalHelper() && !(await ensureReadyFn({ format: resolvedFormat }))) return empty;
 
   const uniqueUris = dedupeTrackUris(uris);
   if (uniqueUris.length === 0) {
@@ -600,6 +616,7 @@ export async function downloadTracks(
   const items = uniqueUris.map((uri) => ({
     uri,
     metadata: buildTrackMetadata(uri, trackMetaMap),
+    format: resolvedFormat,
     folder: authorizedFolder,
     chooseCandidateFn,
     deliverOpts,
@@ -613,6 +630,7 @@ export async function downloadTracks(
         return await downloadOne(item.uri, {
           folder: item.folder,
           metadata: item.metadata,
+          format: item.format,
           signal: itemSignal,
           chooseCandidateFn: item.chooseCandidateFn,
           deliverOpts: item.deliverOpts,
@@ -640,6 +658,26 @@ export async function downloadTracks(
 export function registerDownloadMenu() {
   const trackOnly = (uris) =>
     Array.isArray(uris) && uris.length > 0 && uris.every((uri) => uri.startsWith('spotify:track:'));
+
+  // Nested format picker on right-click ("Download track -> FLAC / AIFF / WAV / MP3 / AAC") so
+  // users can pick a quality per track without changing their default in Settings.
+  if (typeof Spicetify?.ContextMenu?.SubMenu === 'function') {
+    const subItems = DOWNLOAD_FORMATS.map(
+      (fmt) =>
+        new Spicetify.ContextMenu.Item(
+          fmt.label,
+          (uris) => {
+            downloadTracks(uris, { format: fmt.value });
+          },
+          trackOnly,
+        ),
+    );
+    const subMenu = new Spicetify.ContextMenu.SubMenu('Download track', subItems, trackOnly);
+    subMenu.register();
+    return () => {
+      subMenu.deregister?.();
+    };
+  }
 
   const item = new Spicetify.ContextMenu.Item(
     // Uses the format chosen in Diaton settings; not plain "Download", which is Spotify's own offline item.

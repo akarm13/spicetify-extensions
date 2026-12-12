@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.1
+
+### Per-track format submenu
+
+- Turned right-click **Download track** into a nested submenu (**Download track → FLAC (Hi-Res / Max) / FLAC (16-bit CD) / AIFF (16-bit CDJ) / WAV (16-bit PCM) / MP3 (320 kbps) / AAC / M4A (320 kbps)**) so you can choose a format per track (or selection) without changing your default format in settings.
+- Kept readiness caching scoped by whether the chosen format requires `ffmpeg`, so picking MP3/WAV/AIFF after a FLAC download still verifies `ffmpeg`.
+
 ## v1.2.0
 
 ### Multi-format download selector

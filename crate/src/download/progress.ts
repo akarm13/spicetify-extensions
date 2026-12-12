@@ -42,6 +42,7 @@ export interface DownloadBatchResult {
 export interface DownloadQueueItem {
   uri: string;
   metadata?: any;
+  format?: string;
   folder?: any;
   chooseCandidateFn?: any;
   deliverOpts?: any;
