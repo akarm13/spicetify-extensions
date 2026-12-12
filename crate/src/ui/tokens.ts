@@ -379,6 +379,14 @@ export function baseCss() {
   .crate-field::placeholder {
     color: var(--crate-muted);
   }
+  .crate-select {
+    cursor: pointer;
+    padding-inline-end: var(--crate-s4);
+  }
+  .crate-select option {
+    background: var(--crate-surface);
+    color: var(--crate-text);
+  }
 
   /* Segmented control: matches Spotify's borderless tinted pill bar. */
   .crate-segmented {

@@ -104,7 +104,7 @@ Search for **Diaton** in the Marketplace and click **Install**.
 
 ### Manually
 
-Download `diaton.js` from the [latest release](https://github.com/akarm13/spicetify-extensions/releases/latest)
+Download `diaton.js` from the [latest release](https://github.com/akarm13/diaton/releases/latest)
 and copy it into your Spicetify extensions folder:
 
 | Platform      | Path                              |
@@ -213,4 +213,4 @@ Rules that keep it that way:
 
 ## License
 
-MIT. See [LICENSE](https://github.com/akarm13/spicetify-extensions/blob/main/LICENSE).
+MIT. See [LICENSE](https://github.com/akarm13/diaton/blob/main/LICENSE).

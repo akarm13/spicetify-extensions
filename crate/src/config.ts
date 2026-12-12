@@ -54,8 +54,63 @@ export const DEFAULTS = {
 export const COLUMN_WIDTH_MIN = 80;
 export const COLUMN_WIDTH_MAX = 400;
 
+export const DOWNLOAD_FORMATS = [
+  {
+    value: 'flac',
+    label: 'FLAC (Hi-Res / Max)',
+    shortLabel: 'FLAC',
+    ext: 'flac',
+    needsFfmpeg: false,
+    hint: 'Best lossless quality (up to 24-bit). Largest files; no ffmpeg needed.',
+  },
+  {
+    value: 'flac16',
+    label: 'FLAC (16-bit CD)',
+    shortLabel: 'FLAC 16-bit',
+    ext: 'flac',
+    needsFfmpeg: false,
+    hint: '16-bit/44.1 kHz CD-quality lossless. Smaller than Hi-Res; no ffmpeg needed.',
+  },
+  {
+    value: 'aiff',
+    label: 'AIFF (16-bit CDJ)',
+    shortLabel: 'AIFF',
+    ext: 'aiff',
+    needsFfmpeg: true,
+    hint: '16-bit/44.1 kHz AIFF for Pioneer/Rekordbox CDJs. Needs ffmpeg.',
+  },
+  {
+    value: 'wav',
+    label: 'WAV (16-bit PCM)',
+    shortLabel: 'WAV',
+    ext: 'wav',
+    needsFfmpeg: true,
+    hint: 'Uncompressed 16-bit/44.1 kHz WAV for DAWs and CDJs. Needs ffmpeg.',
+  },
+  {
+    value: 'mp3',
+    label: 'MP3 (320 kbps)',
+    shortLabel: 'MP3',
+    ext: 'mp3',
+    needsFfmpeg: true,
+    hint: '320 kbps MP3. Plays everywhere with compact files. Needs ffmpeg.',
+  },
+  {
+    value: 'm4a',
+    label: 'AAC / M4A (320 kbps)',
+    shortLabel: 'AAC (M4A)',
+    ext: 'm4a',
+    needsFfmpeg: false,
+    hint: '320 kbps AAC straight from Tidal. Small files; no ffmpeg needed.',
+  },
+] as const;
+
+export const DOWNLOAD_FORMAT_BY_ID = Object.fromEntries(
+  DOWNLOAD_FORMATS.map((fmt) => [fmt.value, fmt]),
+);
+
 const VALID_CHIP_STYLES = new Set(['filled', 'tinted', 'dot']);
-const VALID_DOWNLOAD_FORMATS = new Set(['flac', 'aiff']);
+const VALID_DOWNLOAD_FORMATS = new Set<string>(DOWNLOAD_FORMATS.map((fmt) => fmt.value));
 
 export let CONFIG = { ...DEFAULTS };
 

@@ -38,6 +38,10 @@ test('fileNameFor and sanitizeFileName strip illegal OS characters, traversal, a
   assert.equal(sanitizeFileName('  ...track\x00name...  '), 'trackname');
   assert.equal(sanitizeFileName('...'), 'download.flac');
   assert.equal(fileNameFor({ track: { title: 'My: Track?' }, format: 'aiff' }), 'My_ Track_.aiff');
+  assert.equal(fileNameFor({ track: { title: 'My Track' }, format: 'flac16' }), 'My Track.flac');
+  assert.equal(fileNameFor({ track: { title: 'My Track' }, format: 'wav' }), 'My Track.wav');
+  assert.equal(fileNameFor({ track: { title: 'My Track' }, format: 'mp3' }), 'My Track.mp3');
+  assert.equal(fileNameFor({ track: { title: 'My Track' }, format: 'm4a' }), 'My Track.m4a');
 });
 
 test('createJob sends optional metadata and format payload', async (t) => {

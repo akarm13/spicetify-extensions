@@ -1,7 +1,8 @@
 # Download helper
 
-Right-click a track → **Download lossless**, and a lossless copy lands in a folder on your computer, with
-the key and BPM written into its tags so Rekordbox and Serato pick them up.
+Right-click a track → **Download track**, and a copy lands in a folder on your computer in the
+format you choose (FLAC, AIFF, WAV, MP3 320, or AAC/M4A 320), with key and BPM written into its
+tags so Rekordbox and Serato pick them up.
 
 Spotify cannot start programs, so Diaton cannot download anything by itself. A small helper runs on
 your computer instead: Diaton asks it for a track over `127.0.0.1`, and the helper finds the track on
@@ -21,10 +22,10 @@ You need a Tidal subscription.
 2. **Install the helper:**
 
    ```sh
-   uv tool install --python 3.13 "git+https://github.com/akarm13/spicetify-extensions@v1.1.3#subdirectory=crate/bridge"
+   uv tool install --python 3.13 "git+https://github.com/akarm13/diaton@v1.2.0#subdirectory=crate/bridge"
    ```
 
-   This puts `diaton-helper` on your PATH, with tiddl and mutagen bundled inside it. The `@v1.1.3`
+   This puts `diaton-helper` on your PATH, with tiddl and mutagen bundled inside it. The `@v1.2.0`
    is the Diaton release the helper comes from: the two are released together, and the checklist in
    settings always shows the command for the version of Diaton you have.
 
@@ -42,12 +43,14 @@ Back in Spotify, the checklist shows **Ready to download**. Files go to `~/Music
 If you skip step 3, the checklist still has a **Sign in to Tidal** button. It opens the same Tidal
 page, and the checklist updates by itself once you approve it.
 
-### AIFF for CDJs
+### Formats and ffmpeg
 
-FLAC needs nothing else. To download **AIFF** (16-bit/44.1 kHz, which every CDJ plays), the helper
-converts the FLAC with ffmpeg, so install it from [ffmpeg.org](https://ffmpeg.org/download.html)
-(`brew install ffmpeg` on macOS, `winget install ffmpeg` on Windows, your package manager on
-Linux). The checklist asks for it only when AIFF is selected.
+**FLAC (Hi-Res / Max)**, **FLAC (16-bit CD)**, and **AAC / M4A (320 kbps)** download straight from
+Tidal and need nothing else. **AIFF (16-bit CDJ)**, **WAV (16-bit PCM)**, and **MP3 (320 kbps)** are
+converted from the lossless source with ffmpeg, so install it from
+[ffmpeg.org](https://ffmpeg.org/download.html) (`brew install ffmpeg` on macOS,
+`winget install ffmpeg` on Windows, your package manager on Linux). The checklist asks for ffmpeg
+only when one of those formats is selected.
 
 ## Everyday commands
 
@@ -73,7 +76,7 @@ that release.
    install command with `--reinstall`:
 
    ```sh
-   uv tool install --reinstall --python 3.13 "git+https://github.com/akarm13/spicetify-extensions@v1.1.3#subdirectory=crate/bridge"
+   uv tool install --reinstall --python 3.13 "git+https://github.com/akarm13/diaton@v1.2.0#subdirectory=crate/bridge"
    ```
 
    `uv tool upgrade diaton-helper` does not do this: the helper is installed from a release tag, and

@@ -9,7 +9,7 @@ exports to Rekordbox, and optional lossless downloads through a bridge you run y
 ## Install
 
 Search for **Diaton** in the Spicetify Marketplace, or download `diaton.js` from the
-[latest release](https://github.com/akarm13/spicetify-extensions/releases/latest) and run:
+[latest release](https://github.com/akarm13/diaton/releases/latest) and run:
 
 ```sh
 spicetify config extensions diaton.js

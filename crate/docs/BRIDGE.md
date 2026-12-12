@@ -143,7 +143,8 @@ of origins. If you hit a CORS error, run `location.origin` in Spotify DevTools, 
    (`https://your-host.tailnet.ts.net:8446`) and token. Clear the URL to go back to the local helper.
 3. The checklist above it checks the bridge, tiddl and the Tidal session.
 4. Optionally turn on **Also save to this device**, choose a **Downloads folder** (File System Access
-   API), and pick **FLAC** or CDJ-safe **AIFF**.
+   API), and pick your download format (**FLAC**, **FLAC 16-bit**, **AIFF**, **WAV**, **MP3 320**,
+   or **AAC / M4A 320**).
 
 ## Updating
 
@@ -157,8 +158,8 @@ Get the code for the release that matches your Diaton (its version is in the ste
 tagged `v<version>`), then rebuild or copy, and restart:
 
 ```sh
-cd spicetify-extensions
-git fetch --tags && git checkout v1.1.3   # the version Diaton asks for
+cd diaton
+git fetch --tags && git checkout v1.2.0   # the version Diaton asks for
 
 # Docker (option A): rebuild, then start it again with the same `docker run` as before
 cd crate/bridge && docker build -t crate-bridge .

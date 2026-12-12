@@ -1,4 +1,4 @@
-import { CONFIG } from '../config.ts';
+import { CONFIG, DOWNLOAD_FORMAT_BY_ID } from '../config.ts';
 import { VERSION } from '../version.ts';
 import { buildRequestSignal } from './client.ts';
 
@@ -10,14 +10,13 @@ import { buildRequestSignal } from './client.ts';
  */
 
 export const LOCAL_HELPER_URL = 'http://127.0.0.1:8787';
-export const HELPER_GUIDE_URL =
-  'https://github.com/akarm13/spicetify-extensions/blob/main/crate/docs/HELPER.md';
+export const HELPER_GUIDE_URL = 'https://github.com/akarm13/diaton/blob/main/crate/docs/HELPER.md';
 export const BRIDGE_UPDATE_GUIDE_URL =
-  'https://github.com/akarm13/spicetify-extensions/blob/main/crate/docs/BRIDGE.md#updating';
+  'https://github.com/akarm13/diaton/blob/main/crate/docs/BRIDGE.md#updating';
 // The helper and the extension are released together under one version, and a release is tagged
 // `v<version>`. Installing from that tag, not from `main`, gives this copy of Diaton the helper it
 // was released with, whichever of the two the user happens to update first.
-const HELPER_SOURCE = `git+https://github.com/akarm13/spicetify-extensions@v${VERSION}#subdirectory=crate/bridge`;
+const HELPER_SOURCE = `git+https://github.com/akarm13/diaton@v${VERSION}#subdirectory=crate/bridge`;
 export const HELPER_INSTALL_COMMAND = `uv tool install --python 3.13 "${HELPER_SOURCE}"`;
 /** The same install, replacing whatever version is there. Also what repairs a broken install. */
 export const HELPER_UPDATE_COMMAND = `uv tool install --reinstall --python 3.13 "${HELPER_SOURCE}"`;
@@ -29,7 +28,7 @@ export const HELPER_RESTART_COMMAND = 'diaton-helper restart';
  * release that changes the helper in a way the extension depends on; it can never be newer than
  * `VERSION`, since that is the helper the commands above install.
  */
-export const MIN_HELPER_VERSION = '1.0.3';
+export const MIN_HELPER_VERSION = '1.2.0';
 export const UV_INSTALL_URL = 'https://docs.astral.sh/uv/getting-started/installation/';
 export const FFMPEG_URL = 'https://ffmpeg.org/download.html';
 
@@ -465,7 +464,7 @@ export async function testBridge({
 
 /** Sanitized basename of the file the bridge saved, e.g. "Just A Little Bit More [556277704].flac". */
 export function fileNameFor(job) {
-  const ext = job?.format === 'aiff' ? 'aiff' : 'flac';
+  const ext = DOWNLOAD_FORMAT_BY_ID[job?.format]?.ext ?? 'flac';
   const saved = String(job?.file || '')
     .split(/[\\/]/)
     .pop();
@@ -607,8 +606,13 @@ export async function helperStatus({
       ok: payload.tidal_signed_in !== false,
       label: 'Signed in to Tidal',
     });
-    if (format === 'aiff') {
-      steps.push({ id: 'ffmpeg', ok: Boolean(payload.ffmpeg_available), label: 'ffmpeg for AIFF' });
+    const fmtSpec = DOWNLOAD_FORMAT_BY_ID[format];
+    if (fmtSpec?.needsFfmpeg) {
+      steps.push({
+        id: 'ffmpeg',
+        ok: Boolean(payload.ffmpeg_available),
+        label: `ffmpeg for ${fmtSpec.shortLabel}`,
+      });
     }
   }
 

@@ -33,7 +33,25 @@ import tidal_auth  # noqa: E402
 
 AUDIO_EXTENSIONS = {".flac", ".aiff", ".aif", ".wav", ".m4a", ".mp3"}
 AIFF_EXTENSIONS = {".aiff", ".aif"}
-SUPPORTED_FORMATS = ("flac", "aiff")
+SUPPORTED_FORMATS = ("flac", "flac16", "aiff", "wav", "mp3", "m4a")
+TRANSCODE_FORMATS = {"aiff", "wav", "mp3"}
+LOSSY_FORMATS = {"mp3", "m4a"}
+FORMAT_EXTENSIONS = {
+    "flac": ".flac",
+    "flac16": ".flac",
+    "aiff": ".aiff",
+    "wav": ".wav",
+    "mp3": ".mp3",
+    "m4a": ".m4a",
+}
+FORMAT_TIDDL_QUALITY = {
+    "flac": "max",
+    "flac16": "high",
+    "aiff": "max",
+    "wav": "max",
+    "mp3": "max",
+    "m4a": "normal",
+}
 DURATION_DRIFT_THRESHOLD_S = 5.0
 
 TIDAL_TRACK_ID_RE = re.compile(
@@ -782,57 +800,87 @@ def _probe_with_mutagen(path: Path, info: dict[str, Any]) -> dict[str, Any]:
     return info
 
 
-def transcode_to_aiff(
+def transcode_audio(
     source_path: str | Path,
+    target_format: str,
     *,
     download_root: Path,
     timeout: int = 180,
 ) -> Path:
-    """Transcode an audio file to CDJ-safe 16-bit/44.1kHz AIFF, preserving cover art."""
+    """Transcode a lossless audio file to AIFF (16/44.1), WAV (16/44.1), or MP3 (320 kbps)."""
+    fmt = target_format.strip().lower()
+    if fmt not in TRANSCODE_FORMATS:
+        raise ValueError(f"unsupported transcode format: {target_format!r}")
+
     src = Path(source_path).resolve()
     root = Path(download_root).resolve()
     src.relative_to(root)  # raises ValueError if outside root
 
-    # Already an AIFF: nothing to convert, so nothing to need ffmpeg for.
-    if src.suffix.lower() in AIFF_EXTENSIONS:
+    target_ext = FORMAT_EXTENSIONS[fmt]
+    already_ext = AIFF_EXTENSIONS if fmt == "aiff" else {target_ext}
+    if src.suffix.lower() in already_ext:
         return src
 
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
-        raise RuntimeError("ffmpeg is required for AIFF transcoding but was not found on PATH")
+        raise RuntimeError(
+            f"ffmpeg is required for {fmt.upper()} transcoding but was not found on PATH"
+        )
 
-    dest = src.with_suffix(".aiff")
-    fd, tmp_name = tempfile.mkstemp(prefix=".crate-", suffix=".aiff", dir=str(dest.parent))
+    dest = src.with_suffix(target_ext)
+    fd, tmp_name = tempfile.mkstemp(prefix=".crate-", suffix=target_ext, dir=str(dest.parent))
     os.close(fd)
     tmp_path = Path(tmp_name)
 
-    cmd = [
-        ffmpeg,
-        "-y",
-        "-i",
-        str(src),
-        "-map",
-        "0:a:0",
-        "-map",
-        "0:v?",
-        "-c:a",
-        "pcm_s16be",
-        "-ar",
-        "44100",
-        "-c:v",
-        "copy",
-        "-write_id3v2",
-        "1",
-        "-id3v2_version",
-        "3",
-        str(tmp_path),
-    ]
+    if fmt == "aiff":
+        codec_args = [
+            "-map",
+            "0:a:0",
+            "-map",
+            "0:v?",
+            "-c:a",
+            "pcm_s16be",
+            "-ar",
+            "44100",
+            "-c:v",
+            "copy",
+            "-write_id3v2",
+            "1",
+            "-id3v2_version",
+            "3",
+        ]
+    elif fmt == "wav":
+        codec_args = [
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            "44100",
+        ]
+    else:  # mp3
+        codec_args = [
+            "-map",
+            "0:a:0",
+            "-map",
+            "0:v?",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "320k",
+            "-c:v",
+            "copy",
+            "-id3v2_version",
+            "3",
+        ]
+
+    cmd = [ffmpeg, "-y", "-i", str(src), *codec_args, str(tmp_path)]
     try:
         completed = run_subprocess(cmd, timeout=timeout)
         if completed.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
             err_line = (completed.stderr or "").strip().splitlines()
             detail = err_line[-1] if err_line else f"ffmpeg exited {completed.returncode}"
-            raise RuntimeError(f"AIFF transcode failed: {detail}")
+            raise RuntimeError(f"{fmt.upper()} transcode failed: {detail}")
         os.replace(tmp_path, dest)
         return dest
     except Exception:
@@ -841,6 +889,16 @@ def transcode_to_aiff(
         except OSError:
             pass
         raise
+
+
+def transcode_to_aiff(
+    source_path: str | Path,
+    *,
+    download_root: Path,
+    timeout: int = 180,
+) -> Path:
+    """Transcode an audio file to CDJ-safe 16-bit/44.1kHz AIFF, preserving cover art."""
+    return transcode_audio(source_path, "aiff", download_root=download_root, timeout=timeout)
 
 
 def build_dj_comment(metadata: dict[str, Any]) -> str:
@@ -931,30 +989,75 @@ def tag_audio_file(
 
         if suffix in AIFF_EXTENSIONS:
             audio = AIFF(str(path))
+            _write_id3_tags(audio, bpm_str, initial_key, comment, isrc, overwrite=overwrite)
+            return {"tagged": True, "format": "aiff"}
+
+        if suffix == ".wav":
+            from mutagen.wave import WAVE
+
+            audio = WAVE(str(path))
+            _write_id3_tags(audio, bpm_str, initial_key, comment, isrc, overwrite=overwrite)
+            return {"tagged": True, "format": "wav"}
+
+        if suffix == ".mp3":
+            from mutagen.mp3 import MP3
+
+            audio = MP3(str(path))
+            _write_id3_tags(audio, bpm_str, initial_key, comment, isrc, overwrite=overwrite)
+            return {"tagged": True, "format": "mp3"}
+
+        if suffix == ".m4a":
+            from mutagen.mp4 import MP4, MP4FreeForm
+
+            audio = MP4(str(path))
             if audio.tags is None:
                 audio.add_tags()
-            # Existing APIC cover art frames remain untouched when setting individual frames.
-            if bpm_str and (overwrite or not audio.tags.getall("TBPM")):
-                audio.tags.delall("TBPM")
-                audio.tags.add(TBPM(encoding=ID3V23_ENCODING, text=[bpm_str]))
-            if initial_key and (overwrite or not audio.tags.getall("TKEY")):
-                audio.tags.delall("TKEY")
-                audio.tags.add(TKEY(encoding=ID3V23_ENCODING, text=[initial_key]))
-            if comment and (overwrite or not audio.tags.getall("COMM")):
-                audio.tags.delall("COMM")
-                audio.tags.add(
-                    COMM(encoding=ID3V23_ENCODING, lang="eng", desc="", text=[comment])
-                )
-            if isrc and not audio.tags.getall("TSRC"):
-                audio.tags.add(TSRC(encoding=ID3V23_ENCODING, text=[isrc]))
-            # mutagen saves ID3v2.4 unless told otherwise. ffmpeg wrote this file's tag as v2.3,
-            # and v2.3 is what Rekordbox and older CDJs read reliably.
-            audio.save(v2_version=3)
-            return {"tagged": True, "format": "aiff"}
+            if bpm_str and (overwrite or not audio.tags.get("tmpo")):
+                audio.tags["tmpo"] = [int(bpm_str)]
+            if initial_key and (overwrite or not audio.tags.get("----:com.apple.iTunes:initialkey")):
+                audio.tags["----:com.apple.iTunes:initialkey"] = [
+                    MP4FreeForm(initial_key.encode("utf-8"))
+                ]
+            if comment and (overwrite or not audio.tags.get("\xa9cmt")):
+                audio.tags["\xa9cmt"] = [comment]
+            if isrc and not audio.tags.get("----:com.apple.iTunes:ISRC"):
+                audio.tags["----:com.apple.iTunes:ISRC"] = [MP4FreeForm(isrc.encode("utf-8"))]
+            audio.save()
+            return {"tagged": True, "format": "m4a"}
     except Exception as exc:
         return {"tagged": False, "warning": f"DJ metadata tagging failed: {exc}"}
 
     return {"tagged": False, "reason": f"unsupported tag format {suffix}"}
+
+
+def _write_id3_tags(
+    audio: Any,
+    bpm_str: str | None,
+    initial_key: str | None,
+    comment: str | None,
+    isrc: str | None,
+    *,
+    overwrite: bool,
+) -> None:
+    """Write ID3v2.3 DJ frames (TBPM, TKEY, COMM, TSRC) onto an AIFF, WAV, or MP3 mutagen object."""
+    from mutagen.id3 import COMM, TBPM, TKEY, TSRC
+
+    if audio.tags is None:
+        audio.add_tags()
+    # Existing APIC cover art frames remain untouched when setting individual frames.
+    if bpm_str and (overwrite or not audio.tags.getall("TBPM")):
+        audio.tags.delall("TBPM")
+        audio.tags.add(TBPM(encoding=ID3V23_ENCODING, text=[bpm_str]))
+    if initial_key and (overwrite or not audio.tags.getall("TKEY")):
+        audio.tags.delall("TKEY")
+        audio.tags.add(TKEY(encoding=ID3V23_ENCODING, text=[initial_key]))
+    if comment and (overwrite or not audio.tags.getall("COMM")):
+        audio.tags.delall("COMM")
+        audio.tags.add(COMM(encoding=ID3V23_ENCODING, lang="eng", desc="", text=[comment]))
+    if isrc and not audio.tags.getall("TSRC"):
+        audio.tags.add(TSRC(encoding=ID3V23_ENCODING, text=[isrc]))
+    # mutagen saves ID3v2.4 unless told otherwise; v2.3 is what Rekordbox and CDJs read reliably.
+    audio.save(v2_version=3)
 
 
 def _snapshot_audio_files(download_root: Path) -> dict[Path, float]:
@@ -976,17 +1079,30 @@ def _existing_file_for_id(
     """An earlier download of this Tidal ID that suits the format asked for, newest first.
 
     The ID is matched as the whole `[<id>]` token the output template writes: as a bare substring
-    123456 would also match "[1234567]". For AIFF, an AIFF made earlier is the answer and the
-    lossless source is second best, to be transcoded. For FLAC only the source will do: an AIFF
-    handed back there would be served as a FLAC.
+    123456 would also match "[1234567]". For transcoded formats (AIFF/WAV/MP3), an existing file
+    in that exact format wins and a lossless source is second best to transcode from. For M4A only
+    an existing `.m4a` matches. For FLAC/FLAC16 only a lossless source (or tiddl's `.m4a` fallback
+    when no `.flac` exists) matches.
     """
     token = f"[{tidal_id}]"
     named = [(mtime, path) for path, mtime in files.items() if token in path.name]
-    aiffs = [item for item in named if item[1].suffix.lower() in AIFF_EXTENSIONS]
-    sources = [item for item in named if item[1].suffix.lower() not in AIFF_EXTENSIONS]
-    # tiddl writes .m4a for tracks Tidal has no lossless stream of; a .flac beside it wins.
-    sources = [item for item in sources if item[1].suffix.lower() == ".flac"] or sources
-    wanted = (aiffs or sources) if output_format == "aiff" else sources
+    if not named:
+        return None
+
+    transcoded_exts = AIFF_EXTENSIONS | {".wav", ".mp3"}
+    sources = [item for item in named if item[1].suffix.lower() not in transcoded_exts]
+    flac_sources = [item for item in sources if item[1].suffix.lower() == ".flac"]
+
+    if output_format in TRANSCODE_FORMATS:
+        target_exts = AIFF_EXTENSIONS if output_format == "aiff" else {FORMAT_EXTENSIONS[output_format]}
+        exact = [item for item in named if item[1].suffix.lower() in target_exts]
+        wanted = exact or flac_sources or sources
+    elif output_format == "m4a":
+        wanted = [item for item in named if item[1].suffix.lower() == ".m4a"]
+    else:
+        # tiddl writes .m4a for tracks Tidal has no lossless stream of; a .flac beside it wins.
+        wanted = flac_sources or sources
+
     return max(wanted)[1] if wanted else None
 
 
@@ -1039,13 +1155,15 @@ def _find_downloaded_file(
 TIDDL_OUTPUT_TEMPLATE = "{item.artist} - {item.title} [{item.id}]"
 
 
-def tiddl_download_command(tiddl_bin: str, tidal_url: str, root: Path) -> list[str]:
+def tiddl_download_command(
+    tiddl_bin: str, tidal_url: str, root: Path, *, track_quality: str = "max"
+) -> list[str]:
     """The tiddl 3 command line for one track into `root`."""
     return [
         tiddl_bin,
         "download",
         "--track-quality",
-        "max",
+        track_quality,
         "--path",
         str(root),
         "--scan-path",
@@ -1069,12 +1187,14 @@ def download_with_tiddl(
     root.mkdir(parents=True, exist_ok=True)
     before = _snapshot_audio_files(root)
 
-    # An AIFF of this track made earlier is what an AIFF request wants. tiddl only knows about
-    # its own FLAC, which is removed once transcoded, so it would download the track again and
-    # the new transcode would replace an AIFF whose tags may have been edited since.
-    if output_format == "aiff":
-        existing = _existing_file_for_id(before, tidal_id, "aiff")
-        if existing is not None and existing.suffix.lower() in AIFF_EXTENSIONS:
+    # An existing file already in the requested format (AIFF/WAV/MP3/M4A) is reused directly so
+    # tiddl does not re-download a temporary FLAC or overwrite tags edited since.
+    if output_format in TRANSCODE_FORMATS or output_format == "m4a":
+        existing = _existing_file_for_id(before, tidal_id, output_format)
+        target_exts = (
+            AIFF_EXTENSIONS if output_format == "aiff" else {FORMAT_EXTENSIONS[output_format]}
+        )
+        if existing is not None and existing.suffix.lower() in target_exts:
             return (existing, True)
 
     tiddl_bin = find_tiddl()
@@ -1082,7 +1202,8 @@ def download_with_tiddl(
         raise RuntimeError("tiddl binary was not found on PATH; install tiddl or set TIDDL_MUSIC_PY")
 
     tidal_url = f"https://tidal.com/track/{tidal_id}"
-    cmd = tiddl_download_command(tiddl_bin, tidal_url, root)
+    track_quality = FORMAT_TIDDL_QUALITY.get(output_format, "max")
+    cmd = tiddl_download_command(tiddl_bin, tidal_url, root, track_quality=track_quality)
     completed = run_subprocess(cmd, timeout=timeout, cwd=root)
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
@@ -1144,24 +1265,28 @@ def _postprocess_result(
     except ValueError:
         return {"status": "error", "error": "downloaded file is outside download root"}
 
-    if output_format == "aiff":
+    if output_format in TRANSCODE_FORMATS:
         source_path = file_path
         try:
-            file_path = transcode_to_aiff(file_path, download_root=root, timeout=min(timeout, 180))
+            file_path = transcode_audio(
+                file_path, output_format, download_root=root, timeout=min(timeout, 180)
+            )
             result["file"] = str(file_path)
-            result["format"] = "aiff"
+            result["format"] = output_format
         except Exception as exc:
             return {"status": "error", "error": str(exc)}
-        # The FLAC this job fetched only to make the AIFF would sit beside it and import as a
-        # duplicate. A FLAC that was already there ("exists") was asked for in its own right
+        # The FLAC this job fetched only to make the transcoded file would sit beside it and import
+        # as a duplicate. A FLAC that was already there ("exists") was asked for in its own right
         # earlier, and stays. source_path was checked above to be inside the download root.
         if result.get("status") == "downloaded" and file_path != source_path:
             try:
                 source_path.unlink()
             except OSError as exc:
-                warnings.append(f"Could not remove the FLAC the AIFF was made from: {exc}")
+                warnings.append(
+                    f"Could not remove the FLAC the {output_format.upper()} was made from: {exc}"
+                )
     else:
-        result["format"] = "flac"
+        result["format"] = output_format
 
     # A file that was already there keeps whatever its owner has written into it since.
     tag_outcome = tag_audio_file(
@@ -1173,6 +1298,13 @@ def _postprocess_result(
 
     probed = probe_audio(file_path)
     existing_audio = dict(result.get("audio") or {})
+    if output_format in LOSSY_FORMATS:
+        # Lossy outputs have bitrate rather than lossless bit depth; drop any FLAC hint from Tidal.
+        existing_audio.pop("bit_depth", None)
+        existing_audio.pop("bits_per_sample", None)
+        existing_audio["codec"] = "MP3" if output_format == "mp3" else "AAC"
+    elif output_format in TRANSCODE_FORMATS:
+        existing_audio["codec"] = output_format.upper()
     existing_audio.update({k: v for k, v in probed.items() if v is not None})
     result["audio"] = existing_audio
 

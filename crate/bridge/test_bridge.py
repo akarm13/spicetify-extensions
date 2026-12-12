@@ -788,7 +788,7 @@ class TestConcurrencyPersistenceAndManagement(unittest.TestCase):
             self.assertTrue(payload["tiddl_available"])
             self.assertFalse(payload["ffmpeg_available"])
             self.assertTrue(payload["mutagen_available"])
-            self.assertEqual(payload["formats"], ["flac", "aiff"])
+            self.assertEqual(payload["formats"], list(matcher.SUPPORTED_FORMATS))
         finally:
             fx.close()
 
@@ -1655,6 +1655,136 @@ class TestHelperAutostart(unittest.TestCase):
     def test_autostart_uses_this_interpreter(self) -> None:
         cmd = diaton_helper.helper_command(Path("/m"), 8787)
         self.assertEqual(cmd[:3], [sys.executable, "-m", "diaton_helper"])
+
+
+class TestMultiFormatDownloads(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_tiddl_quality_matches_requested_format(self) -> None:
+        self.assertEqual(matcher.FORMAT_TIDDL_QUALITY["flac"], "max")
+        self.assertEqual(matcher.FORMAT_TIDDL_QUALITY["flac16"], "high")
+        self.assertEqual(matcher.FORMAT_TIDDL_QUALITY["m4a"], "normal")
+        cmd_cd = matcher.tiddl_download_command(
+            "tiddl", SAMPLE_TIDAL_URL, self.root, track_quality="high"
+        )
+        self.assertIn("--track-quality", cmd_cd)
+        self.assertEqual(cmd_cd[cmd_cd.index("--track-quality") + 1], "high")
+
+    def test_existing_file_selection_respects_each_format(self) -> None:
+        flac = self.root / "Artist - Track [99].flac"
+        mp3 = self.root / "Artist - Track [99].mp3"
+        m4a = self.root / "Artist - Track [99].m4a"
+        wav = self.root / "Artist - Track [99].wav"
+        for p in (flac, mp3, m4a, wav):
+            p.write_bytes(b"data")
+        files = {flac: 1.0, mp3: 2.0, m4a: 3.0, wav: 4.0}
+        self.assertEqual(matcher._existing_file_for_id(files, 99, "flac"), flac)
+        self.assertEqual(matcher._existing_file_for_id(files, 99, "flac16"), flac)
+        self.assertEqual(matcher._existing_file_for_id(files, 99, "mp3"), mp3)
+        self.assertEqual(matcher._existing_file_for_id(files, 99, "wav"), wav)
+        self.assertEqual(matcher._existing_file_for_id(files, 99, "m4a"), m4a)
+        # M4A must not return an existing FLAC when no .m4a exists yet.
+        self.assertIsNone(matcher._existing_file_for_id({flac: 1.0}, 99, "m4a"))
+
+    def test_transcode_audio_supports_wav_and_mp3(self) -> None:
+        src = self.root / "Artist - Song [77].flac"
+        src.write_bytes(b"fLaC")
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, timeout=180, cwd=None, env=None):
+            seen_cmds.append(cmd)
+            Path(cmd[-1]).write_bytes(b"encoded-bytes")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(matcher, "find_ffmpeg", return_value="/usr/bin/ffmpeg"),
+            mock.patch.object(matcher, "run_subprocess", side_effect=fake_run),
+        ):
+            wav_out = matcher.transcode_audio(src, "wav", download_root=self.root)
+            mp3_out = matcher.transcode_audio(src, "mp3", download_root=self.root)
+
+        self.assertEqual(wav_out.suffix, ".wav")
+        self.assertEqual(mp3_out.suffix, ".mp3")
+        self.assertIn("pcm_s16le", seen_cmds[0])
+        self.assertIn("libmp3lame", seen_cmds[1])
+        self.assertIn("320k", seen_cmds[1])
+
+    def test_tag_audio_file_supports_mp3_wav_and_m4a(self) -> None:
+        meta = {"bpm": 128, "camelot": "8A", "key": "Am", "isrc": "US1234567890"}
+        saved: dict[str, Any] = {}
+
+        class FakeID3Tags:
+            def __init__(self) -> None:
+                self.frames: list[Any] = []
+
+            def getall(self, name: str) -> list[Any]:
+                return [f for f in self.frames if type(f).__name__ == name]
+
+            def delall(self, name: str) -> None:
+                self.frames = [f for f in self.frames if type(f).__name__ != name]
+
+            def add(self, frame: Any) -> None:
+                self.frames.append(frame)
+
+        def make_id3_cls(slot: str):
+            class _FakeID3Audio:
+                def __init__(self, _path: str) -> None:
+                    self.tags = FakeID3Tags()
+
+                def add_tags(self) -> None:
+                    self.tags = FakeID3Tags()
+
+                def save(self, v2_version: int = 3) -> None:
+                    saved[slot] = (v2_version, [type(f).__name__ for f in self.tags.frames])
+
+            return _FakeID3Audio
+
+        class FakeMP4:
+            def __init__(self, _path: str) -> None:
+                self.tags: dict[str, Any] = {}
+
+            def add_tags(self) -> None:
+                self.tags = {}
+
+            def save(self) -> None:
+                saved["m4a"] = dict(self.tags)
+
+        fake_mp3_mod = types.ModuleType("mutagen.mp3")
+        fake_mp3_mod.MP3 = make_id3_cls("mp3")  # type: ignore[attr-defined]
+        fake_wave_mod = types.ModuleType("mutagen.wave")
+        fake_wave_mod.WAVE = make_id3_cls("wav")  # type: ignore[attr-defined]
+        fake_mp4_mod = types.ModuleType("mutagen.mp4")
+        fake_mp4_mod.MP4 = FakeMP4  # type: ignore[attr-defined]
+        fake_mp4_mod.MP4FreeForm = lambda b: b  # type: ignore[attr-defined]
+
+        mp3_path = self.root / "t.mp3"
+        wav_path = self.root / "t.wav"
+        m4a_path = self.root / "t.m4a"
+        for p in (mp3_path, wav_path, m4a_path):
+            p.write_bytes(b"0")
+
+        with mock.patch.dict(
+            sys.modules,
+            {"mutagen.mp3": fake_mp3_mod, "mutagen.wave": fake_wave_mod, "mutagen.mp4": fake_mp4_mod},
+        ):
+            r_mp3 = matcher.tag_audio_file(mp3_path, meta)
+            r_wav = matcher.tag_audio_file(wav_path, meta)
+            r_m4a = matcher.tag_audio_file(m4a_path, meta)
+
+        self.assertTrue(r_mp3["tagged"])
+        self.assertTrue(r_wav["tagged"])
+        self.assertTrue(r_m4a["tagged"])
+        self.assertEqual(saved["mp3"][0], 3)
+        self.assertIn("TBPM", saved["mp3"][1])
+        self.assertEqual(saved["wav"][0], 3)
+        self.assertIn("TKEY", saved["wav"][1])
+        self.assertEqual(saved["m4a"]["tmpo"], [128])
+        self.assertEqual(saved["m4a"]["----:com.apple.iTunes:initialkey"], [b"8A"])
 
 
 if __name__ == "__main__":

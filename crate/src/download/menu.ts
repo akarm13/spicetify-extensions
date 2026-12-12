@@ -97,8 +97,13 @@ export function describeAudio(audio) {
   const codec = audio.codec ? String(audio.codec).toUpperCase() : '';
   const bits = audio.bit_depth ?? audio.bits_per_sample;
   const depth = bits ? `${bits}-bit` : '';
+  const rawBitrate = audio.bitrate;
+  const kbps =
+    !depth && typeof rawBitrate === 'number' && Number.isFinite(rawBitrate) && rawBitrate > 0
+      ? `${Math.round(rawBitrate / 1000)} kbps`
+      : '';
   const rate = formatSampleRate(audio.sample_rate_hz ?? audio.sample_rate);
-  const spec = [depth, rate].filter(Boolean).join('/');
+  const spec = [depth || kbps, rate].filter(Boolean).join('/');
   return [codec, spec].filter(Boolean).join(' ');
 }
 
@@ -637,8 +642,8 @@ export function registerDownloadMenu() {
     Array.isArray(uris) && uris.length > 0 && uris.every((uri) => uri.startsWith('spotify:track:'));
 
   const item = new Spicetify.ContextMenu.Item(
-    // FLAC or AIFF, whichever is set; not plain "Download", which is Spotify's own offline item.
-    'Download lossless',
+    // Uses the format chosen in Diaton settings; not plain "Download", which is Spotify's own offline item.
+    'Download track',
     (uris) => {
       downloadTracks(uris);
     },

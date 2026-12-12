@@ -107,6 +107,23 @@ test('the checklist names what is missing, in order', async (t) => {
   assert.equal(aiffNoFfmpeg.ready, false);
   assert.equal(aiffNoFfmpeg.steps.at(-1).id, 'ffmpeg');
 
+  for (const transcoded of ['wav', 'mp3']) {
+    const missing = await helperStatus({
+      format: transcoded,
+      check: async () => ({ ok: true, payload: await health().json() }),
+    });
+    assert.equal(missing.ready, false, `${transcoded} needs ffmpeg`);
+    assert.equal(missing.steps.at(-1).id, 'ffmpeg');
+  }
+
+  for (const native of ['flac', 'flac16', 'm4a']) {
+    const okNative = await helperStatus({
+      format: native,
+      check: async () => ({ ok: true, payload: await health().json() }),
+    });
+    assert.equal(okNative.ready, true, `${native} needs no ffmpeg`);
+  }
+
   const ready = await helperStatus({
     format: 'flac',
     check: async () => ({ ok: true, payload: await health().json() }),
@@ -273,7 +290,7 @@ test('the out-of-date wording says what is installed, what is needed, and that d
 });
 
 test('the install and update commands fetch the helper released with this Diaton', () => {
-  const source = `"git+https://github.com/akarm13/spicetify-extensions@v${VERSION}#subdirectory=crate/bridge"`;
+  const source = `"git+https://github.com/akarm13/diaton@v${VERSION}#subdirectory=crate/bridge"`;
   assert.equal(HELPER_INSTALL_COMMAND, `uv tool install --python 3.13 ${source}`);
   assert.equal(HELPER_UPDATE_COMMAND, `uv tool install --reinstall --python 3.13 ${source}`);
 });

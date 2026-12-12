@@ -33,7 +33,7 @@ import tidal_auth  # noqa: E402
 DEFAULT_PORT = 8787
 LABEL = "dev.diaton.helper"
 SERVICE = "diaton-helper"
-GUIDE_URL = "https://github.com/akarm13/spicetify-extensions/blob/main/crate/docs/HELPER.md"
+GUIDE_URL = "https://github.com/akarm13/diaton/blob/main/crate/docs/HELPER.md"
 
 
 def data_dir() -> Path:
@@ -228,8 +228,8 @@ def checklist(music_dir: Path) -> list[tuple[bool, str, str]]:
         (caps["tidal_signed_in"], "Signed in to Tidal", "run `diaton-helper login`"),
         (
             caps["ffmpeg_available"],
-            "ffmpeg (only for AIFF)",
-            "install it from https://ffmpeg.org/download.html if you want AIFF",
+            "ffmpeg (for AIFF, WAV, MP3)",
+            "install it from https://ffmpeg.org/download.html if you want AIFF, WAV, or MP3",
         ),
         (True, f"Files go to {music_dir}", ""),
     ]
@@ -238,7 +238,7 @@ def checklist(music_dir: Path) -> list[tuple[bool, str, str]]:
 def print_checklist(music_dir: Path) -> bool:
     ready = True
     for ok, what, fix in checklist(music_dir):
-        optional = "only for AIFF" in what
+        optional = "for AIFF" in what
         mark = "✓" if ok else ("–" if optional else "✗")
         print(f"  {mark} {what}" + (f": {fix}" if not ok and fix else ""))
         if not ok and not optional:

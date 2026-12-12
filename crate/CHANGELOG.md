@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.2.0
+
+### Multi-format download selector
+
+- Replaced the 2-option FLAC/AIFF toggle in **Diaton settings → Downloads** with a format dropdown
+  supporting 6 quality/format presets: **FLAC (Hi-Res / Max)**, **FLAC (16-bit CD)**,
+  **AIFF (16-bit CDJ)**, **WAV (16-bit PCM)**, **MP3 (320 kbps)**, and **AAC / M4A (320 kbps)**,
+  with per-format hint text and kbps display for lossy downloads.
+- Updated `diaton-helper` (`v1.2.0`) to pass format-matched `--track-quality` (`max`, `high`,
+  `normal`) to `tiddl`, transcode AIFF/WAV/MP3 via `ffmpeg`, reuse existing files per format, and
+  write DJ metadata tags (`BPM`, `INITIALKEY`, `COMMENT`, `ISRC`) across FLAC, AIFF, WAV, MP3, and
+  M4A.
+- Updated repository references from `akarm13/spicetify-extensions` to `akarm13/diaton`.
+
 ## v1.1.3
 
 ### Scroll smoothness and startup reliability

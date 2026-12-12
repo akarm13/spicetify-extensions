@@ -1,5 +1,7 @@
 import {
   CONFIG,
+  DOWNLOAD_FORMATS,
+  DOWNLOAD_FORMAT_BY_ID,
   saveConfig,
   resetConfig,
   isBridgeConfigured,
@@ -129,6 +131,34 @@ function choiceRow(label, hint, field, options, onChange?) {
   }
 
   control.appendChild(group);
+  return row;
+}
+
+/** Native dropdown select matching .crate-field, with optional per-option hint text. */
+function selectRow(label, hint, field, options, onChange?) {
+  const resolveHint = (value) => {
+    const match = options.find((opt) => opt.value === value);
+    return match?.hint || hint;
+  };
+  const { row, control } = rowShell(label, resolveHint(CONFIG[field]));
+  const hintEl = row.querySelector('.crate-row__hint');
+
+  const select = el('select', 'crate-field crate-select');
+  select.setAttribute('aria-label', label);
+  for (const option of options) {
+    const opt = el('option', '', option.label);
+    opt.value = option.value;
+    if (CONFIG[field] === option.value) opt.selected = true;
+    select.appendChild(opt);
+  }
+  select.addEventListener('change', () => {
+    CONFIG[field] = select.value;
+    if (hintEl) hintEl.textContent = resolveHint(select.value);
+    announceChange();
+    onChange?.(select.value);
+  });
+
+  control.appendChild(select);
   return row;
 }
 
@@ -549,11 +579,13 @@ function helpFor(step, status, refresh) {
   if (step.id === 'tidal') return tidalHelp(refresh);
   if (step.id === 'ffmpeg') {
     const body = el('div', 'crate-setup__body');
+    const selected = DOWNLOAD_FORMAT_BY_ID[CONFIG.downloadFormat];
+    const fmtLabel = selected?.shortLabel || 'AIFF, WAV, and MP3';
     body.append(
       el(
         'p',
         'crate-row__hint',
-        'AIFF is made from the FLAC with ffmpeg. FLAC downloads work without it.',
+        `${fmtLabel} is converted from FLAC with ffmpeg. FLAC and AAC (M4A) downloads work without it.`,
       ),
       externalLink('Get ffmpeg', FFMPEG_URL),
     );
@@ -762,14 +794,11 @@ function downloadsArea() {
 
     area.append(
       setup,
-      choiceRow(
+      selectRow(
         'Download format',
-        'FLAC for archival libraries, AIFF for Pioneer/Rekordbox CDJ compatibility.',
+        'Choose audio quality and format for downloads.',
         'downloadFormat',
-        [
-          { value: 'flac', label: 'FLAC' },
-          { value: 'aiff', label: 'AIFF (CDJ)' },
-        ],
+        DOWNLOAD_FORMATS,
         () => renderSetup(setup, () => renderRecentDownloads(recent)),
       ),
     );
