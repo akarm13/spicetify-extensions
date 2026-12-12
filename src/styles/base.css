@@ -1,0 +1,316 @@
+.crate-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: var(--crate-chip-h);
+  min-width: var(--crate-chip-min-w);
+  padding: 0 var(--crate-chip-px);
+  border: 0;
+  border-radius: var(--crate-r-sm);
+  background: var(--crate-chip-hue, transparent);
+  color: var(--crate-chip-ink, var(--crate-text));
+  font-family: var(--crate-font);
+  font-size: var(--crate-fs-body);
+  font-weight: var(--crate-fw-bold);
+  line-height: 1;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  /* Never narrower than its label. min-width above replaces flex's own "not below the content"
+       floor, so without this a tight cell squeezes the chip and the centred label spills out of
+       both sides, dark ink on a dark row: "F♯m (12A)" reads as "#m (12A". */
+  flex-shrink: 0;
+}
+.crate-chip[data-camelot],
+.crate-chip[role='button'] {
+  cursor: pointer;
+  user-select: none;
+  transition:
+    transform var(--crate-dur) var(--crate-ease),
+    filter var(--crate-dur) var(--crate-ease),
+    box-shadow var(--crate-dur) var(--crate-ease);
+}
+.crate-chip[data-camelot]:hover,
+.crate-chip[role='button']:hover {
+  filter: brightness(1.06);
+}
+.crate-chip[data-camelot]:active,
+.crate-chip[role='button']:active {
+  transform: scale(0.96);
+}
+.crate-chip[aria-pressed='true'] {
+  box-shadow: 0 0 0 2px var(--crate-text);
+}
+.crate-chip--sm {
+  height: var(--crate-chip-h-sm);
+  min-width: var(--crate-s6);
+  padding: 0 var(--crate-s1);
+  font-size: var(--crate-fs-small);
+}
+
+/* Tinted: the hue only as a wash. Quieter in a dense column, still reads as a code. */
+.crate-chip--tinted {
+  background: var(--crate-chip-tint, transparent);
+  border: 1px solid var(--crate-chip-edge, var(--crate-border));
+  color: var(--crate-text);
+}
+
+/* Dot: no fill at all, the hue reduced to a mark. For people who want the key to whisper. */
+.crate-chip--dot {
+  gap: var(--crate-s1);
+  background: transparent;
+  border: 1px solid var(--crate-border);
+  color: var(--crate-text);
+}
+.crate-chip--dot::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: var(--crate-r-pill);
+  background: var(--crate-chip-hue, var(--crate-muted));
+  box-shadow: 0 0 0 1px var(--crate-border);
+  flex: 0 0 auto;
+}
+
+.crate-chip--muted {
+  background: var(--crate-surface-chip-muted);
+  color: var(--crate-muted);
+}
+
+.crate-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--crate-s2);
+  min-height: var(--crate-btn-h);
+  padding: 0 var(--crate-s3);
+  border: 1px solid var(--crate-border-strong);
+  border-radius: var(--crate-r-pill);
+  background: transparent;
+  color: var(--crate-text);
+  font-family: var(--crate-font);
+  font-size: var(--crate-fs-body);
+  font-weight: var(--crate-fw-bold);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--crate-dur) var(--crate-ease),
+    border-color var(--crate-dur) var(--crate-ease),
+    transform var(--crate-dur) var(--crate-ease);
+}
+.crate-btn:hover {
+  background: var(--crate-hover);
+  border-color: var(--crate-text);
+}
+.crate-btn:active {
+  transform: scale(0.98);
+  background: var(--crate-press);
+}
+.crate-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.crate-btn--primary {
+  background: var(--crate-accent);
+  border-color: transparent;
+  color: var(--crate-ink-on-accent);
+}
+.crate-btn--primary:hover {
+  background: var(--crate-accent);
+  filter: brightness(1.08);
+  border-color: transparent;
+}
+/* Square, icon-only: the button is as wide as it is tall. */
+.crate-btn--icon {
+  width: var(--crate-btn-h-sm);
+  min-height: var(--crate-btn-h-sm);
+  padding: 0;
+}
+.crate-btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--crate-muted);
+}
+.crate-btn--ghost:hover {
+  background: var(--crate-hover);
+  border-color: transparent;
+  color: var(--crate-text);
+}
+
+.crate-btn:focus-visible,
+.crate-chip:focus-visible,
+.crate-switch:focus-visible,
+.crate-field:focus-visible {
+  outline: 2px solid var(--crate-text);
+  outline-offset: 2px;
+}
+
+.crate-field {
+  min-height: var(--crate-btn-h);
+  padding: 0 var(--crate-s3);
+  border: 1px solid var(--crate-border);
+  border-radius: var(--crate-r-sm);
+  background: var(--crate-surface-field);
+  color: var(--crate-text);
+  font-family: var(--crate-font);
+  font-size: var(--crate-fs-body);
+  transition:
+    border-color var(--crate-dur) var(--crate-ease),
+    background-color var(--crate-dur) var(--crate-ease);
+}
+.crate-field:hover {
+  border-color: var(--crate-border-strong);
+  background: var(--crate-hover-strong);
+}
+.crate-field::placeholder {
+  color: var(--crate-muted);
+}
+.crate-select {
+  cursor: pointer;
+  padding-inline-end: var(--crate-s4);
+}
+.crate-select option {
+  background: var(--crate-surface);
+  color: var(--crate-text);
+}
+
+/* Segmented control: matches Spotify's borderless tinted pill bar. */
+.crate-segmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--crate-r-pill);
+  background: var(--crate-surface-segmented);
+}
+.crate-segmented__item {
+  padding: var(--crate-s1) var(--crate-s3);
+  border: 0;
+  border-radius: var(--crate-r-pill);
+  background: transparent;
+  color: var(--crate-muted);
+  font-family: var(--crate-font);
+  font-size: var(--crate-fs-body);
+  font-weight: var(--crate-fw-medium);
+  cursor: pointer;
+  transition:
+    background-color var(--crate-dur) var(--crate-ease),
+    color var(--crate-dur) var(--crate-ease);
+}
+.crate-segmented__item:hover {
+  color: var(--crate-text);
+}
+.crate-segmented__item[aria-checked='true'] {
+  background: var(--crate-text);
+  color: var(--crate-ink-on-text);
+  font-weight: var(--crate-fw-bold);
+}
+.crate-segmented__item:focus-visible {
+  outline: 2px solid var(--crate-text);
+  outline-offset: 2px;
+}
+
+/* Matches Spotify Encore's native toggle (green track + white circular thumb). */
+.crate-switch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--crate-r-pill);
+  background: var(--crate-surface-switch);
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background-color var(--crate-dur) var(--crate-ease);
+}
+.crate-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--crate-r-pill);
+  background: var(--crate-switch-knob);
+  transition: transform var(--crate-dur) var(--crate-ease);
+}
+.crate-switch[aria-checked='true'] {
+  background: var(--crate-accent);
+}
+.crate-switch[aria-checked='true']::after {
+  transform: translateX(16px);
+}
+
+.crate-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--crate-s4);
+  min-height: var(--crate-row-h-lg);
+  padding: var(--crate-s2) 0;
+  border-bottom: 1px solid var(--crate-border);
+  font-family: var(--crate-font);
+}
+.crate-row:last-child {
+  border-bottom: 0;
+}
+.crate-row__text {
+  min-width: 0;
+}
+.crate-row__label {
+  color: var(--crate-text);
+  font-size: var(--crate-fs-label);
+  font-weight: var(--crate-fw-regular);
+}
+.crate-row__hint {
+  margin-top: 2px;
+  color: var(--crate-muted);
+  font-size: var(--crate-fs-body);
+  line-height: 1.4;
+}
+.crate-row__control {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--crate-s2);
+}
+
+.crate-section {
+  margin: var(--crate-s6) 0 var(--crate-s1);
+  color: var(--crate-muted);
+  font-family: var(--crate-font);
+  font-size: var(--crate-fs-small);
+  font-weight: var(--crate-fw-bold);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.crate-section:first-child {
+  margin-top: 0;
+}
+
+.crate-status--ok {
+  color: var(--crate-status-ok);
+}
+.crate-status--warn {
+  color: var(--crate-status-warn);
+}
+.crate-status--err {
+  color: var(--crate-status-err);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crate-btn,
+  .crate-btn:active,
+  .crate-chip[data-camelot],
+  .crate-chip[data-camelot]:active,
+  .crate-segmented__item,
+  .crate-field,
+  .crate-switch,
+  .crate-switch::after {
+    transition: none;
+  }
+  .crate-btn:active,
+  .crate-chip[data-camelot]:active {
+    transform: none;
+  }
+}

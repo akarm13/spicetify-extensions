@@ -6,9 +6,10 @@ coverage/
 # Dependencies
 node_modules/
 
-# Generated files
+# Generated / vendored files
 *.min.js
 *.bundle.js
+src/types/spicetify-globals.d.ts
 
 # Specific files
 config.json

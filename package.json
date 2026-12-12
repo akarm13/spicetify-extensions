@@ -1,0 +1,29 @@
+{
+  "name": "diaton",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs --minify",
+    "build-local": "node scripts/build.mjs --minify",
+    "install:spicetify": "node scripts/build.mjs --minify --install",
+    "watch": "node scripts/build.mjs --watch --install",
+    "test": "node --import ./scripts/css-loader.mjs --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "icon": "node showcase/icon.mjs && prettier --write src/ui/icon.ts",
+    "assets": "node showcase/capture.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@floating-ui/dom": "^1.6.13",
+    "idb": "^8.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^25.0.3",
+    "esbuild": "^0.25.0",
+    "prettier": "^3.7.4",
+    "typescript": "^6.0.3"
+  }
+}

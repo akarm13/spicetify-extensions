@@ -5,11 +5,8 @@ on:
   pull_request:
 
 jobs:
-  crate:
+  diaton:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: crate
     steps:
       - uses: actions/checkout@v4
 
@@ -18,7 +15,7 @@ jobs:
           # Node runs the .ts tests directly; type stripping needs no flag from 22.18, and 24 is LTS.
           node-version: 24
           cache: npm
-          cache-dependency-path: crate/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: Install
         run: npm ci
@@ -29,9 +26,8 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      # `build` writes into the local Spicetify folder; `build-local` writes dist/ instead.
       - name: Build
-        run: npm run build-local
+        run: npm run build
 
       - name: Check the build produced the extension
         run: |
@@ -46,7 +42,7 @@ jobs:
       - name: Helper tests
         run: |
           python -m pip install --quiet 'mutagen>=1.47'
-          python -m unittest discover -s bridge -p 'test_*.py'
+          python -m unittest discover -s helper -p 'test_*.py'
 
       - name: Formatting
         run: npm run format:check

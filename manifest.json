@@ -2,9 +2,9 @@
   {
     "name": "Diaton",
     "description": "Key and BPM in every track row, a scale popover, a key and tempo filter, a set builder and planner with creative arcs, reversible playlist reorder, and Rekordbox export, and optional lossless downloads.",
-    "preview": "crate/img/preview.png",
+    "preview": "img/preview.png",
     "main": "https://raw.githubusercontent.com/akarm13/diaton/dist/diaton.js",
-    "readme": "crate/README.md",
+    "readme": "README.md",
     "authors": [
       {
         "name": "akarm13",
